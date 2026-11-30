@@ -7,6 +7,16 @@ mkdir -p "$SCRATCH"
 ROOT="$(mktemp -d "$SCRATCH/openvms-install-test.XXXXXX")"
 mkdir -p "$ROOT/bin"
 
+# Proteção dos ancestrais e sudo real sem tocar no checkout fonte.
+if [[ $EUID == 0 ]] || ! /usr/bin/sudo -n true; then
+  echo 'Use tester não root com sudo NOPASSWD' >&2
+  exit 1
+fi
+PROTECTED=$(/usr/bin/sudo mktemp -d /opt/openvms-test.XXXXXXXX)
+/usr/bin/sudo chmod 755 "$PROTECTED"
+trap '/usr/bin/sudo rm -rf -- "$PROTECTED"' EXIT
+export PROTECTED
+
 # Use os mesmos artefatos do checkout que o instalador recebe (sem source).
 pin() { sed -n "s/^$1=//p" "$SOURCE_DIR/deploy/images.env"; }
 CPU_IMAGE=$(pin OPENVMS_IMAGE_CPU)
@@ -33,7 +43,7 @@ image_id() {
   hash=$(printf 'config:%s' "$1" | sha256sum)
   printf 'sha256:%s\n' "${hash%% *}"
 }
-active="$OPENVMS_INSTALL_DIR/.mock-active-image"
+active="${MOCK_ACTIVE_PATH:-$OPENVMS_INSTALL_DIR/.mock-active-image}"
 pulled="$MOCK_CALLS.pulled"
 case "$1 $2" in
   'compose version') echo 'Docker Compose version v2.39.4'; exit 0 ;;
@@ -173,7 +183,8 @@ case "$1" in
   image)
     [[ "$2" == inspect ]] || unexpected
     case "$*" in
-      *'{{index .Config.Labels "org.opencontainers.image.revision"}}'*) printf '%s\n' "${IMAGE_REVISION:-$IMAGE_SOURCE}" ;;
+      *'{{index .Config.Labels "org.opencontainers.image.revision"}}'*)
+        printf '%s\n' "${IMAGE_REVISION:-$(sed -n 's/^OPENVMS_IMAGE_SOURCE=//p' "$OPENVMS_INSTALL_DIR/deploy/images.env")}" ;;
       *org.opencontainers.image.revision*) echo 'template parsing error: invalid revision label format' >&2; exit 64 ;;
       *'{{.Architecture}}'*) echo amd64 ;;
       *'{{.Os}}'*) echo linux ;;
@@ -193,21 +204,34 @@ esac
 MOCK
 cat > "$ROOT/bin/git" <<'MOCK'
 #!/usr/bin/env bash
-set -e
-if [[ "$1" == clone ]]; then
-  target="${*: -1}"
+set -euo pipefail
+args=("$@")
+if [[ ${1:-} == -c && ${2:-} == safe.directory=* ]]; then shift 2; fi
+if [[ $1 == clone ]]; then
+  target=${*: -1}
   /usr/bin/git init -q "$target"
-  mkdir -p "$target/deploy" "$target/conf"
+  mkdir -p "$target"/{deploy,conf,client,server}
   cp "$SOURCE_DIR/docker-compose.yml" "$target/"
   cp "$SOURCE_DIR/conf/config.yaml" "$target/conf/"
-  cp "$SOURCE_DIR/deploy/"{images.env,compose.ghcr.yml,compose.nvidia.yml} "$target/deploy/"
+  cp "$SOURCE_DIR/deploy/"{images.env,compose.ghcr.yml,compose.nvidia.yml,mediamtx.yml,nginx.conf} "$target/deploy/"
+  touch "$target/client/.fixture" "$target/server/.fixture"
   /usr/bin/git -C "$target" remote add origin https://github.com/LeonardoDiasRR/open-vms.git
-elif [[ "$1" == -C && "$3 $4" == 'diff --quiet' ]]; then
-  if [[ "$5" == HEAD ]]; then [[ "${DIRTY_DEPLOY:-0}" != 1 ]]; else [[ "$5" == "$IMAGE_SOURCE" && "${CHECKOUT_DRIFT:-0}" != 1 ]]; fi
-elif [[ "$*" == *'rev-parse'* && "$*" == *HEAD* ]]; then
-  printf '%s\n' "$IMAGE_SOURCE"
-elif [[ "$1" == -C && "$3 $4 $5" == 'remote get-url origin' ]]; then
-  exec /usr/bin/git "$@"
+  /usr/bin/git -C "$target" add .
+  /usr/bin/git -C "$target" -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+  revision=$(/usr/bin/git -C "$target" rev-parse HEAD)
+  sed -i "s/^OPENVMS_IMAGE_SOURCE=.*/OPENVMS_IMAGE_SOURCE=$revision/" "$target/deploy/images.env"
+elif [[ $1 == -C && $3 == diff && $4 == --quiet ]]; then
+  if [[ $5 == HEAD ]]; then
+    [[ ${DIRTY_DEPLOY:-0} != 1 ]] || exit 1
+  else
+    [[ ${CHECKOUT_DRIFT:-0} != 1 ]] || exit 1
+  fi
+  exec /usr/bin/git "${args[@]}"
+elif [[ $1 == -C && $3 == remote && $4 == get-url && $5 == origin ]]; then
+  exec /usr/bin/git "${args[@]}"
+elif [[ $1 == config && ${2:-} == --file ]]; then
+  printf 'git %s\n' "$*" >> "$MOCK_CALLS"
+  exec /usr/bin/git "${args[@]}"
 else
   printf 'unexpected git %s\n' "$*" >> "$MOCK_CALLS"
   exit 96
@@ -217,6 +241,15 @@ cat > "$ROOT/bin/sudo" <<'MOCK'
 #!/usr/bin/env bash
 [[ "${FAIL_SUDO:-0}" != 1 ]] || exit 42
 [[ "$1" == -v ]] && exit 0
+case "$1 ${*: -1}" in
+  'git '*"$PROTECTED/"*)
+    printf 'sudo git %s\n' "$2" >> "$MOCK_CALLS"
+    exec /usr/bin/sudo -n env SOURCE_DIR="$SOURCE_DIR" MOCK_CALLS="$MOCK_CALLS" "$ROOT/bin/git" "${@:2}" ;;
+  'chown '*"$PROTECTED/"*|'chmod '*"$PROTECTED/"*|'mkdir '*"$PROTECTED/"*|'mktemp '*"$PROTECTED/"*|\
+  'tee '*"$PROTECTED/"*|'ln '*"$PROTECTED/"*|'rm '*"$PROTECTED/"*)
+    printf 'sudo %s\n' "$*" >> "$MOCK_CALLS"
+    exec /usr/bin/sudo -n "$@" ;;
+esac
 exec "$@"
 MOCK
 cat > "$ROOT/bin/ss" <<'MOCK'
@@ -474,6 +507,64 @@ run active_local_build failure 'migra|build local|imagem local' OPENVMS_INSTALL_
 assert local_build_never_replaced calls_are active_local_build '^(pull |up )' ''
 /usr/bin/git -C "$app" remote set-url origin https://github.com/other/repo.git
 run wrong_repo failure 'pertence a outro repositório' OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive"
+
+mkdir "$ROOT/git-home"
+outside_config=$(mktemp /tmp/openvms-fora.XXXXXXXX.conf)
+trap '/usr/bin/sudo rm -rf -- "$PROTECTED"; rm -f -- "$outside_config"' EXIT
+printf '[core]\n\tfilemode = true\n' > "$outside_config"
+chmod 0666 "$outside_config"
+for name in root_readable root_unreadable root_wrong_origin root_git_include root_git_include_bom root_git_malformed third_owner; do
+  fixture "$name"
+  if [[ $name == root_wrong_origin ]]; then
+    /usr/bin/git -C "$ROOT/$name/app" remote set-url origin https://github.com/other/repo.git
+  fi
+  if [[ $name == root_git_include ]]; then
+    /usr/bin/git -C "$ROOT/$name/app" config --local include.path "$outside_config"
+  fi
+  if [[ $name == root_git_malformed ]]; then
+    # Config malformado: o parser do Git falha; rc≠0 deve recusar o checkout.
+    printf '[[[secao quebrada\n' >> "$ROOT/$name/app/.git/config"
+  fi
+  if [[ $name == root_git_include_bom ]]; then
+    # BOM UTF-8 antes da primeira seção: o Git ignora o BOM e veria o include
+    # externo; um grep ancorado em ^ não. O parser do Git deve recusar.
+    { printf '\xef\xbb\xbf'; cat "$ROOT/$name/app/.git/config";
+      printf '[include]\n\tpath = %s\n' "$outside_config";
+    } > "$ROOT/$name/app/.git/config.tmp"
+    mv "$ROOT/$name/app/.git/config.tmp" "$ROOT/$name/app/.git/config"
+  fi
+  /usr/bin/sudo mv "$ROOT/$name/app" "$PROTECTED/$name"
+  owner=root:root
+  if [[ $name == third_owner ]]; then owner=nobody:$(id -gn nobody); fi
+  /usr/bin/sudo chown -R "$owner" "$PROTECTED/$name"
+done
+/usr/bin/sudo chmod 000 "$PROTECTED/root_unreadable/.git"
+assert fixture_uid_differs test "$(stat -c %u "$PROTECTED/root_readable/.git/HEAD")" != "$(id -u)"
+if HOME="$ROOT/git-home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    /usr/bin/git -C "$PROTECTED/root_readable" rev-parse HEAD >"$ROOT/plain_git.log" 2>&1; then
+  printf 'FAIL fixture Git sem exceção\n'
+  failures=$((failures + 1))
+fi
+assert plain_git_dubious grep -qi 'dubious ownership' "$ROOT/plain_git.log"
+run sudo_clone success 'Instalação validada' OPENVMS_INSTALL_DIR="$PROTECTED/fresh" OPENVMS_MEDIA_DIR="$PROTECTED/fresh/archive"
+assert sudo_clone_owner test "$(stat -c %u:%g "$PROTECTED/fresh")" = "$(id -u):$(id -g)"
+assert sudo_clone_chown grep -q "^sudo chown -R $(id -u):$(id -g) " "$ROOT/sudo_clone/calls"
+for name in root_readable root_unreadable root_wrong_origin root_git_include root_git_include_bom root_git_malformed third_owner; do
+  expected=failure reason='propriedade|permissões|ilegível'
+  case $name in
+    root_readable) expected=success; reason='Instalação validada' ;;
+    root_wrong_origin) reason='outro repositório' ;;
+  esac
+  run "$name" "$expected" "$reason" OPENVMS_INSTALL_DIR="$PROTECTED/$name" \
+    OPENVMS_MEDIA_DIR="$PROTECTED/$name/archive" MOCK_ACTIVE_PATH="$ROOT/$name/active" \
+    HOME="$ROOT/git-home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  assert "${name}_no_recursive_chown" assert_absent '^sudo chown -R ' "$ROOT/$name/calls"
+  if [[ $expected == failure ]]; then
+    assert "${name}_no_compose" assert_absent '^config ' "$ROOT/$name/calls"
+  fi
+done
+assert root_readable_owner_preserved test "$(stat -c %u "$PROTECTED/root_readable")" = 0
+assert git_global_not_written test ! -e "$ROOT/git-home/.gitconfig"
 if ((failures)); then
   printf '%s teste(s) falharam; logs: %s\n' "$failures" "$ROOT"
   exit 1
