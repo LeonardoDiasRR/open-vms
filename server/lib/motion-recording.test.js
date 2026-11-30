@@ -24,6 +24,8 @@ function rig({ detectorAlive = true, prerollAlive = true } = {}) {
 test('arm with unchanged inputs and live processes keeps everything', async () => {
   const { motion, calls } = rig();
   await motion.arm(CAMERA);
+  // first arming stops the continuous ingest of the profile (`!current`) and starts both processes
+  assert.deepEqual(calls, ['ingest.stop', 'preroll.start', 'detector.start']);
   calls.length = 0;
   assert.deepEqual(await motion.arm(CAMERA), { armed: true });
   assert.deepEqual(calls, []);
@@ -67,4 +69,62 @@ test('a promotion finishing after disarm does not reopen ingest', async () => {
   await moving;
   assert.equal(motion.stateOf('cam-1'), 'off');
   assert.ok(!calls.includes('ingest.start'));
+});
+
+test('an identical rearm while recording does not touch the processes', async () => {
+  const { motion, calls, preroll } = rig();
+  preroll.promote = () => Promise.resolve(['seg']);
+  await motion.arm(CAMERA);
+  await motion._onMotion(motion.cameras.get('cam-1'));
+  assert.equal(motion.stateOf('cam-1'), 'recording');
+  calls.length = 0;
+  assert.deepEqual(await motion.arm(CAMERA), { armed: true });
+  assert.deepEqual(calls, []);
+});
+
+test('motion with the disk limit already active does nothing', async () => {
+  const { motion, calls, preroll } = rig();
+  let promoted = false;
+  preroll.promote = () => { promoted = true; return Promise.resolve([]); };
+  await motion.arm(CAMERA);
+  motion.diskLimited = () => true;
+  calls.length = 0;
+  await motion._onMotion(motion.cameras.get('cam-1'));
+  assert.ok(!promoted);
+  assert.deepEqual(calls, []);
+});
+
+test('the disk limit closing during promotion keeps the ingest closed', async () => {
+  const { motion, calls, preroll } = rig();
+  let finish;
+  preroll.promote = () => new Promise((resolve) => { finish = resolve; });
+  await motion.arm(CAMERA);
+  calls.length = 0;
+  const moving = motion._onMotion(motion.cameras.get('cam-1'));
+  await new Promise((resolve) => setImmediate(resolve));
+  motion.diskLimited = () => true;
+  finish([]);
+  await moving;
+  // the camera is still armed in `recording`: only the disk guard can stop the ingest here
+  assert.equal(motion.stateOf('cam-1'), 'recording');
+  assert.ok(!calls.includes('ingest.start'));
+});
+
+test('a real rearm waits for the in-flight promotion before restarting', async () => {
+  const { motion, calls, preroll } = rig();
+  let finish;
+  preroll.promote = () => new Promise((resolve) => { finish = resolve; });
+  await motion.arm(CAMERA);
+  calls.length = 0;
+  const moving = motion._onMotion(motion.cameras.get('cam-1'));
+  const rearming = motion.arm({ ...CAMERA, sensitivity: 7 });
+  await new Promise((resolve) => setImmediate(resolve));
+  // the old cleanup promotes and stops by cameraId: nothing may restart while it is in flight
+  assert.deepEqual(calls, []);
+  finish([]);
+  await Promise.all([moving, rearming]);
+  const stop = calls.indexOf('preroll.stop');
+  const start = calls.indexOf('preroll.start');
+  assert.ok(stop !== -1 && start !== -1 && stop < start);
+  assert.equal(calls.lastIndexOf('preroll.stop'), stop); // no stop hits the new buffer
 });

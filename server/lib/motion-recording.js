@@ -16,6 +16,7 @@ class MotionRecording {
     this.diskLimited = diskLimited; this.postRollMs = postRollMs;
     this.schedule = schedule; this.cancel = cancel; this.log = log;
     this.cameras = new Map();
+    this.promoting = new Map(); // cameraId -> in-flight promotion (see _onMotion)
   }
   stateOf(id) { const c = this.cameras.get(id); return c ? c.state : 'off'; }
 
@@ -33,6 +34,9 @@ class MotionRecording {
     // The continuous worker of the same profile survives a mode switch; `disarm` only stops the ingest the
     // motion entry owns, so the first motion arming has to stop it here.
     if (!current) this.ingest.stop(profileId);
+    // the promotion in flight cleans up by cameraId (preroll.js drops the buffer on stop): let it finish
+    // before this disarm + preroll.start or the old cleanup kills the fresh buffer (report 16, review 1)
+    await (this.promoting.get(cameraId) || Promise.resolve()).catch(() => {});
     await this.disarm(cameraId).catch(() => {});
     const c = { cameraId, profileId, detectSource, recordSource, outDir, base, sensitivity,
       state: 'idle', stopHandle: null };
@@ -53,6 +57,21 @@ class MotionRecording {
       return;
     }
     c.state = 'recording';
+    // the promote + preroll.stop pair acts by cameraId: a real rearm waits on this promise so the old
+    // cleanup cannot drop or stop the buffer the new arming starts
+    const promoting = this._promote(c);
+    this.promoting.set(c.cameraId, promoting);
+    try {
+      await promoting;
+    } finally {
+      if (this.promoting.get(c.cameraId) === promoting) this.promoting.delete(c.cameraId);
+    }
+    // the promotion awaits: the disk may have closed or the camera may have been disarmed meanwhile
+    if (this.cameras.get(c.cameraId) !== c || c.state !== 'recording' || this.diskLimited()) return;
+    this.ingest.start(c.profileId, { source: c.recordSource, outDir: c.outDir, maxSessions: 90 });
+  }
+
+  async _promote(c) {
     try {
       const promoted = await this.preroll.promote(c.cameraId, { base: c.base, profileId: c.profileId, seconds: 60 });
       if (!promoted.length) this.log(`motion ${c.cameraId}: no pre-recording available`);
@@ -61,9 +80,6 @@ class MotionRecording {
       this.log(`motion ${c.cameraId}: promotion failed (${e.message})`);
     }
     await this.preroll.stop(c.cameraId).catch(() => {});
-    // the promotion awaits: the disk may have closed or the camera may have been disarmed meanwhile
-    if (this.cameras.get(c.cameraId) !== c || c.state !== 'recording' || this.diskLimited()) return;
-    this.ingest.start(c.profileId, { source: c.recordSource, outDir: c.outDir, maxSessions: 90 });
   }
 
   _onIdle(c) {
