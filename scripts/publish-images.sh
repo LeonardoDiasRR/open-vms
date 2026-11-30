@@ -76,11 +76,12 @@ PY
 write_authorized() { # prova a ação push: PUT-sonda com payload inválido.
   local token=$1 code
   printf 'openvms-push-probe' > "$tmp/pushprobe"
-  code=$(curl_anon -sS -o "$tmp/pushprobe.out" -w '%{http_code}' -X PUT \
-    -H "Authorization: Bearer $token" \
+  # O token do push nunca aparece em argv: o cabeçalho entra via config do curl no stdin (-K -).
+  code=$(curl_anon -sS -K - -o "$tmp/pushprobe.out" -w '%{http_code}' -X PUT \
     -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' \
     --data-binary @"$tmp/pushprobe" \
-    "$base/manifests/openvms-push-probe") || return 1
+    "$base/manifests/openvms-push-probe" \
+    <<< "header = \"Authorization: Bearer $token\"") || return 1
   case $code in
     401|403) return 1 ;; # o token emitido não tem a ação push
     400|422) return 0 ;; # autorizado: o registry aceitou a escrita e rejeitou o payload
@@ -112,8 +113,10 @@ lookup() {
   token=$(curl_anon -fsS "$registry/token?scope=repository:$repo:pull" |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])') || die 'token anônimo indisponível'
   [[ -n $token ]] || die 'token anônimo vazio'
-  code=$(curl_anon -sSI -D "$tmp/headers" -o /dev/null -w '%{http_code}' \
-    -H "Authorization: Bearer $token" -H "Accept: $accept" "$base/manifests/$tag") ||
+  # Idem: o token (mesmo anônimo) entra por stdin, nunca por argv.
+  code=$(curl_anon -sSI -K - -D "$tmp/headers" -o /dev/null -w '%{http_code}' \
+    -H "Accept: $accept" "$base/manifests/$tag" \
+    <<< "header = \"Authorization: Bearer $token\"") ||
     die "consulta de $tag inconclusiva; não publique"
   case $code in
     404) observed='' ;;
@@ -158,6 +161,8 @@ done
 for variant in cpu gpu; do
   [[ -z ${pins[$variant]} ]] || continue
   tag=${tags[$variant]}
+  # shortcut: janela lookup→push não é atômica no GHCR; publicar apenas um writer por vez e habilitar
+  # tag immutability (padrões cpu-*, gpu-*) no GHCR do repositório elimina o risco.
   lookup "$tag"
   [[ -z $observed ]] || die "tag $tag apareceu durante o build; não sobrescrevi"
   docker push "$ref:$tag" >&2 || die "push de $tag falhou; verifique login/permissões e reexecute para retomar"
