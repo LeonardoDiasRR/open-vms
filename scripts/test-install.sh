@@ -516,14 +516,16 @@ run invalid_variant failure 'OPENVMS_VARIANT' OPENVMS_VARIANT=tpu
 assert invalid_variant_no_pull_or_up calls_are invalid_variant '^(pull |up )' ''
 run engine_ubuntu success 'Instalação validada' INSTALL_ENGINE=1 DPKG_ENGINE=absent
 assert ubuntu_only grep -Eq '^repo .*https://download.docker.com/linux/ubuntu jammy stable$' "$ROOT/engine_ubuntu/calls"
-assert docker_keyring_readable calls_are engine_ubuntu '^chmod .*keyring' $'chmod 0644 /etc/apt/keyrings/docker.gpg'
+assert docker_keyring_readable calls_are engine_ubuntu \
+  '^((chmod .*keyring|systemctl (enable|disable|restart|start|stop|mask|unmask)))' \
+  $'chmod 0644 /etc/apt/keyrings/docker.gpg\nsystemctl enable --now docker.service'
 assert never_debian assert_absent '/linux/debian' "$ROOT/engine_ubuntu/calls"
-assert engine_mutations calls_are engine_ubuntu '^(apt-get |systemctl enable)' \
+assert engine_mutations calls_are engine_ubuntu '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
   $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
 run engine_distro failure 'Debian|Ubuntu' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
 run engine_unsupported_codename failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/unsupported"
 assert unsupported_release_checked grep -Fxq 'curl https://download.docker.com/linux/ubuntu/dists/unsupported/Release' "$ROOT/engine_unsupported_codename/calls"
-assert unsupported_no_bootstrap assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl)' "$ROOT/engine_unsupported_codename/calls"
+assert unsupported_no_bootstrap assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/engine_unsupported_codename/calls"
 run engine_debian success 'Instalação validada' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/debian"
 assert debian_repo grep -Eq '^repo .*https://download.docker.com/linux/debian bookworm stable$' "$ROOT/engine_debian/calls"
 run engine_unsupported_arch failure 'x86_64' INSTALL_ENGINE=1 DPKG_ENGINE=absent UNSUPPORTED_ARCH=1
@@ -532,28 +534,34 @@ run engine_remote failure 'socket Unix' INSTALL_ENGINE=1 DPKG_ENGINE=absent DOCK
 run cli_missing_engine_installed failure '[Rr]epar' INSTALL_ENGINE=1 DPKG_ENGINE=known
 run cli_missing_socket_exists failure '[Rr]epar' INSTALL_ENGINE=1 DPKG_ENGINE=absent SOCKET_EVIDENCE=1
 run cli_oficial_sem_engine success 'Instalação validada' CLI_ONLY=official DPKG_ENGINE=absent
-assert official_cli_bootstrap calls_are cli_oficial_sem_engine '^(apt-get |systemctl enable)' \
+assert official_cli_bootstrap calls_are cli_oficial_sem_engine '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
   $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
 run cli_desconhecida_sem_engine failure 'CLI Docker.*origem.*manualmente' CLI_ONLY=foreign DPKG_ENGINE=absent
-assert foreign_cli_no_bootstrap assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl)' "$ROOT/cli_desconhecida_sem_engine/calls"
+assert foreign_cli_no_bootstrap assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/cli_desconhecida_sem_engine/calls"
 # Pacote oficial instalado, mas o "docker" no PATH é de terceiro (divergência PATH×dpkg).
 run cli_sombreada_sem_engine failure 'CLI Docker.*origem.*manualmente' CLI_ONLY=official CLI_SHADOW=1 DPKG_ENGINE=absent
-assert shadow_cli_no_bootstrap assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl)' "$ROOT/cli_sombreada_sem_engine/calls"
+assert shadow_cli_no_bootstrap assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/cli_sombreada_sem_engine/calls"
 run engine_evidence_inconclusive failure 'determinar|Repare' INSTALL_ENGINE=1 DPKG_ENGINE=absent LOAD_QUERY=fail
-assert inconclusive_no_mutations assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl)' "$ROOT/engine_evidence_inconclusive/calls"
+assert inconclusive_no_mutations assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/engine_evidence_inconclusive/calls"
 run existing_dead failure '[Rr]epar|daemon' DAEMON_DOWN=1
 run plugin_only success 'Instalação validada' COMPOSE_PLUGIN=absent
-assert plugin_only_mutations calls_are plugin_only '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get |systemctl (restart|enable))' \
+assert plugin_only_mutations calls_are plugin_only \
+  '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
   $'apt-get install --dry-run docker-compose-plugin\napt-get install -y --no-remove docker-compose-plugin'
 run plugin_broken failure 'plugin|manual' COMPOSE_PLUGIN=broken
 run plugin_foreign failure 'plugin|manual' COMPOSE_PLUGIN=absent DPKG_ENGINE=foreign
 run plugin_origin failure 'plugin|manual' COMPOSE_PLUGIN=absent APT_FOREIGN=1
 run plugin_upgrade failure 'plugin|manual' COMPOSE_PLUGIN=absent APT_PLUGIN_UPGRADES_ENGINE=1
 run running_untouched success 'Instalação validada' OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
+# apt-get banido por completo, exceto no plugin_upgrade: sua consulta legítima
+# `install --dry-run` (plano 1501-1507) é comparada como sequência exata abaixo.
 for name in engine_distro engine_unsupported_arch engine_no_sudo engine_remote cli_missing_engine_installed cli_missing_socket_exists existing_dead \
-  plugin_broken plugin_foreign plugin_origin plugin_upgrade running_untouched; do
-  assert "${name}_no_mutation" assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get (update|install -y)|systemctl (restart|enable))' "$ROOT/$name/calls"
+  plugin_broken plugin_foreign plugin_origin running_untouched; do
+  assert "${name}_no_mutation" assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/$name/calls"
 done
+assert plugin_upgrade_mutation_sequence calls_are plugin_upgrade \
+  '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' \
+  $'apt-get install --dry-run docker-compose-plugin'
 assert running_no_policy assert_absent '^apt-cache ' "$ROOT/running_untouched/calls"
 run incompatible_compose failure 'Compose' CONFIG_FAIL=1
 assert incompatible_compose_no_pull_or_up calls_are incompatible_compose '^(pull |up )' ''
