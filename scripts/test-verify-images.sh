@@ -10,6 +10,8 @@ git init -q "$repo"
 git -C "$repo" config user.name Test
 git -C "$repo" config user.email test@example.invalid
 printf 'FROM scratch\n' > "$repo/Dockerfile.ghcr"
+printf 'OPENVMS_IMAGE_PREVIEW=0\n' > "$repo/deploy/images.env"
+git -C "$repo" add deploy/images.env
 git -C "$repo" add Dockerfile.ghcr
 git -C "$repo" commit -qm source
 sha=$(git -C "$repo" rev-parse HEAD)
@@ -153,6 +155,7 @@ printf '# diferente da revisão entregue\n' >> "$repo/Dockerfile.ghcr"
 git -C "$repo" add Dockerfile.ghcr deploy/images.env
 git -C "$repo" commit -qm current
 cp -- "$src/scripts/verify-images.sh" "$repo/scripts/"
+printf '/scripts/\n' >> "$repo/.git/info/exclude"
 cd -- "$tmp"
 verify() { bash "$repo/scripts/verify-images.sh" "$@"; }
 candidate() { verify --revision "$sha" --cpu "$1" --gpu "${2:-${refs[gpu]}}"; }
@@ -187,3 +190,84 @@ touch "$tmp/INJECT_DENY"
 reject 'token anônimo' candidate "${refs[cpu]}"
 rm -- "$tmp/INJECT_DENY"
 printf 'Verificação: casos passaram.\n'
+cp "$src/scripts/publish-images.sh" "$repo/scripts/"
+git -C "$repo" restore deploy/images.env
+git -C "$repo" checkout -q --detach "$sha"
+export PUBLISH_TRACE="$tmp/docker.calls"
+export PUBLISH_TAG_URL="$OPENVMS_TEST_REGISTRY/v2/openvms-test/manifests"
+export PUBLISH_CPU="${refs[cpu]#*@}" PUBLISH_GPU="${refs[gpu]#*@}"
+export DOCKER_CONFIG="$tmp/dockercfg"
+mkdir -p "$DOCKER_CONFIG" "$tmp/bin"
+printf '{"auths":{"ghcr.io":{"auth":"ZmFrZTpmYWtl"}}}\n' > "$DOCKER_CONFIG/config.json"
+export PATH="$tmp/bin:$PATH"
+cat > "$tmp/bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1 $2" in
+  'buildx build')
+    variant=''
+    for arg in "$@"; do
+      case $arg in
+        OPENVMS_RUNTIME=ffmpeg) variant=cpu ;;
+        OPENVMS_RUNTIME=ffmpeg-nvidia) variant=gpu ;;
+      esac
+    done
+    [[ -n $variant ]]
+    printf 'build %s\n' "$variant" >> "$PUBLISH_TRACE" ;;
+  'push ghcr.io/leonardodiasrr/open-vms:'*)
+    tag=${2##*:}
+    printf 'push %s\n' "$tag" >> "$PUBLISH_TRACE"
+    case $tag in cpu-*) digest=$PUBLISH_CPU ;; gpu-*) digest=$PUBLISH_GPU ;; *) exit 99 ;; esac
+    basic=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["auths"]["ghcr.io"]["auth"])' "$DOCKER_CONFIG/config.json")
+    token=$(curl -qfsS -H "Authorization: Basic $basic" \
+      "$OPENVMS_TEST_REGISTRY/token?service=fixture&scope=repository:openvms-test:push" |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+    curl -qfsS -X PUT -H "Authorization: Bearer $token" --data-binary "$digest" "$PUBLISH_TAG_URL/$tag" ;;
+  'pull ghcr.io/leonardodiasrr/open-vms@sha256:'*)
+    [[ $(<"$DOCKER_CONFIG/config.json") == '{"auths":{"ghcr.io":{}}}' ]]
+    printf 'pull %s\n' "${2#*@}" >> "$PUBLISH_TRACE" ;;
+  *) exit 99 ;;
+esac
+MOCK
+chmod +x "$tmp/bin/docker"
+publish() { bash "$repo/scripts/publish-images.sh" "$sha"; }
+tag_cpu="cpu-$sha"
+tag_gpu="gpu-$sha"
+cp "$repo/deploy/images.env" "$tmp/manifest.before"
+reject_push_denied() {
+  touch "$tmp/INJECT_DENY_PUSH"
+  : > "$PUBLISH_TRACE"
+  reject 'sem autorização de escrita' publish
+  [[ ! -s $PUBLISH_TRACE ]]
+  ! grep -q '^OPENVMS_IMAGE_' "$tmp/error" || exit 1
+  rm -- "$tmp/INJECT_DENY_PUSH"
+}
+reject_push_denied
+touch "$tmp/INJECT_TOKEN_NO_PUSH"
+: > "$PUBLISH_TRACE"
+reject 'token sem a ação push' publish
+[[ ! -s $PUBLISH_TRACE ]]
+! grep -q '^OPENVMS_IMAGE_' "$tmp/error" || exit 1
+rm -- "$tmp/INJECT_TOKEN_NO_PUSH"
+touch "$tmp/INJECT_GPU_PUSH"
+: > "$PUBLISH_TRACE"
+reject "push de $tag_gpu" publish
+! grep -q '^OPENVMS_IMAGE_' "$tmp/error" || exit 1
+[[ $(<"$PUBLISH_TRACE") == "$(printf 'build cpu\nbuild gpu\npush %s\npush %s' "$tag_cpu" "$tag_gpu")" ]]
+cmp "$tmp/manifest.before" "$repo/deploy/images.env"
+rm -- "$tmp/INJECT_GPU_PUSH"
+: > "$PUBLISH_TRACE"
+publish > "$tmp/resume"
+[[ $(<"$PUBLISH_TRACE") == "$(printf 'build gpu\npush %s\npull %s\npull %s' "$tag_gpu" "$PUBLISH_CPU" "$PUBLISH_GPU")" ]]
+printf 'OPENVMS_IMAGE_SOURCE=%s\nOPENVMS_IMAGE_CPU=%s\nOPENVMS_IMAGE_GPU=%s\n' \
+  "$sha" "${refs[cpu]}" "${refs[gpu]}" > "$tmp/pins"
+cmp "$tmp/pins" "$tmp/resume"
+cmp "$tmp/manifest.before" "$repo/deploy/images.env"
+reject_push_denied # Também falha se ambos os pins já existem.
+touch "$tmp/INJECT_root"
+: > "$PUBLISH_TRACE"
+reject "tag existente $tag_cpu inválida" publish
+[[ ! -s $PUBLISH_TRACE ]]
+! grep -q '^OPENVMS_IMAGE_' "$tmp/error" || exit 1
+rm -- "$tmp/INJECT_root"
+printf 'Publicação: parcial, retomada e tag inválida verificadas.\n'
