@@ -347,13 +347,13 @@ if [[ "$selected" == gpu ]]; then
   pull_images --policy missing api
   if nvenc_log="$(timeout --signal=TERM --kill-after=3s 30s "${DOCKER[@]}" run \
     --rm --network none --gpus 1 --pull never --entrypoint ffmpeg "$image" \
-    -nostdin -hide_banner -loglevel error -f lavfi -i color=c=black:s=128x128:r=5 \
+    -nostdin -hide_banner -loglevel error -f lavfi -i color=c=black:s=320x240:r=5 \
     -frames:v 2 -c:v h264_nvenc -f null - 2>&1)"; then
     say "Codificação NVIDIA NVENC verificada."
   else
     rc=$?
     if { [[ "$rc" == 1 ]] && grep -Eqi 'Cannot load lib(cuda|nvidia-encode)|No NVENC capable devices|No capable devices found|driver does not support.*nvenc|minimum required.*driver|OpenEncodeSessionEx failed|Cannot init CUDA' <<< "$nvenc_log"; } || \
-      { [[ "$rc" == 125 ]] && grep -Eqi 'could not select device driver|nvidia-container-(cli|runtime)|unresolvable CDI devices' <<< "$nvenc_log"; }; then
+      { [[ "$rc" == 125 ]] && grep -Eqi 'could not select device driver|nvidia-container-(cli|runtime)|unresolvable CDI devices|failed to discover GPU vendor from CDI' <<< "$nvenc_log"; }; then
       printf '%s\n' "$nvenc_log" | redact_compose | tee -a "$log_file" >&2
       if [[ "$VARIANT" != auto || -n "$existing_api" ]]; then
         die "NVENC indisponível. Confira a GPU, o driver e o NVIDIA Container Toolkit." "$rc"
