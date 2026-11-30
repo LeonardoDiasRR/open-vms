@@ -98,14 +98,9 @@ function restreamRoutes(store, deps) {
         tokens: deps.tokens,
       });
       // spec 2026-10-16: the state watch listens to the DECISION (already made), never decides.
-      // A request without credential and without token is mediamtx's anonymous probe (the 401 that
-      // triggers Digest): it is not a read failure and wakes no hook.
-      if (body.action === 'read') {
-        const hasCredential = !!(body.user || body.password
-          || new URLSearchParams(String(body.query || '')).has('ovms_token'));
-        if (r.status === 200) deps.hubState?.readAttempt?.(body.path);
-        else if (r.reason === 'invalid credential' && hasCredential) deps.hubState?.readRefused?.(body.path, 'auth_failed');
-      }
+      // Only an authorized read wakes the watcher. A refusal here is about a CONSUMER credential: the Hub
+      // pulls the camera with the source URL, so a consumer 401 proves nothing about the camera (report 10).
+      if (body.action === 'read' && r.status === 200) deps.hubState?.readAttempt?.(body.path);
       // ponytail: any status != 200 is a refusal for mediamtx; the message serves the log
       if (r.status !== 200) throw new AppError(CODE_FOR_STATUS[r.status] || 'invalid_credentials');
       return { ok: true };

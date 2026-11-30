@@ -16,13 +16,33 @@ class MotionRecording {
     this.diskLimited = diskLimited; this.postRollMs = postRollMs;
     this.schedule = schedule; this.cancel = cancel; this.log = log;
     this.cameras = new Map();
+    this.promoting = new Map(); // cameraId -> in-flight promotion (see _onMotion)
   }
   stateOf(id) { const c = this.cameras.get(id); return c ? c.state : 'off'; }
 
   async arm({ cameraId, profileId, detectSource, recordSource, outDir, base, sensitivity = 5 }) {
     if (this.diskLimited()) { this.log(`motion ${cameraId}: disk limit reached, not arming`); return { armed: false }; }
+    // Idempotent (report 16): rearmIngest() runs every 60 s. The same camera with the same inputs already
+    // owns its processes — stopping them would cut the RTSP session and split the recording file.
+    const current = this.cameras.get(cameraId);
+    const same = current && current.profileId === profileId && current.detectSource === detectSource
+      && current.recordSource === recordSource && current.outDir === outDir
+      && current.base === base && current.sensitivity === sensitivity;
+    const alive = current && this.detector.running(cameraId)
+      && (current.state === 'recording' || this.preroll.running(cameraId));
+    if (same && alive) return { armed: true };
+    // The continuous worker of the same profile survives a mode switch; `disarm` only stops the ingest the
+    // motion entry owns, so the first motion arming has to stop it here.
+    if (!current) this.ingest.stop(profileId);
+    if (current) current.invalidated = true; // the in-flight promotion must never reopen the ingest (review 2)
+    // the promotion in flight cleans up by cameraId (preroll.js drops the buffer on stop): let it finish
+    // before this disarm + preroll.start or the old cleanup kills the fresh buffer (report 16, review 1)
+    await (this.promoting.get(cameraId) || Promise.resolve()).catch(() => {});
+    // the wait yields: the disk may have closed meanwhile — disarm the stale entry and refuse
+    if (this.diskLimited()) { await this.disarm(cameraId).catch(() => {}); return { armed: false }; }
     await this.disarm(cameraId).catch(() => {});
-    const c = { cameraId, profileId, recordSource, outDir, base, state: 'idle', stopHandle: null };
+    const c = { cameraId, profileId, detectSource, recordSource, outDir, base, sensitivity,
+      state: 'idle', stopHandle: null };
     this.cameras.set(cameraId, c);
     await this.preroll.start(cameraId, { source: recordSource }).catch((e) => this.log(`preroll ${cameraId}: ${e.message}`));
     await this.detector.start(cameraId, {
@@ -34,11 +54,27 @@ class MotionRecording {
   }
 
   async _onMotion(c) {
+    if (this.diskLimited()) return;
     if (c.state === 'recording') {
       if (c.stopHandle !== null) { this.cancel(c.stopHandle); c.stopHandle = null; }
       return;
     }
     c.state = 'recording';
+    // the promote + preroll.stop pair acts by cameraId: a real rearm waits on this promise so the old
+    // cleanup cannot drop or stop the buffer the new arming starts
+    const promoting = this._promote(c);
+    this.promoting.set(c.cameraId, promoting);
+    try {
+      await promoting;
+    } finally {
+      if (this.promoting.get(c.cameraId) === promoting) this.promoting.delete(c.cameraId);
+    }
+    // the promotion awaits: the disk may have closed, the camera disarmed, or a rearm invalidated this entry
+    if (this.cameras.get(c.cameraId) !== c || c.invalidated || c.state !== 'recording' || this.diskLimited()) return;
+    this.ingest.start(c.profileId, { source: c.recordSource, outDir: c.outDir, maxSessions: 90 });
+  }
+
+  async _promote(c) {
     try {
       const promoted = await this.preroll.promote(c.cameraId, { base: c.base, profileId: c.profileId, seconds: 60 });
       if (!promoted.length) this.log(`motion ${c.cameraId}: no pre-recording available`);
@@ -47,7 +83,6 @@ class MotionRecording {
       this.log(`motion ${c.cameraId}: promotion failed (${e.message})`);
     }
     await this.preroll.stop(c.cameraId).catch(() => {});
-    this.ingest.start(c.profileId, { source: c.recordSource, outDir: c.outDir, maxSessions: 90 });
   }
 
   _onIdle(c) {
