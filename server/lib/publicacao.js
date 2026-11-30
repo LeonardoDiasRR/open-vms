@@ -58,6 +58,9 @@ async function reconcile(base, { store, deps, conf }) {
   const dropped = [];
   for (const p of await listPaths(base)) {
     if (desired[p.name] || !known.has(p.name.split('/')[0])) continue;
+    // already inert: re-replacing it with `publisher` makes the Hub reload its config for nothing
+    // (report 13: two reloads every 30 s). Removal is about live sources, not the tombstone.
+    if (p.source === 'publisher') continue;
     await removePath(base, p.name);
     dropped.push(p.name);
   }
