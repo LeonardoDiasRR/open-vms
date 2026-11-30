@@ -170,6 +170,143 @@ check_checkout_origin() {
     *) die "Checkout em $INSTALL_DIR pertence a outro repositório. Não executarei seu Compose." ;;
   esac
 }
+priv_prefix() {
+  PRIV=()
+  if (( EUID == 0 )); then return 0; fi
+  command -v sudo >/dev/null && sudo -v || return 1
+  PRIV=(sudo)
+}
+bootstrap_host() {
+  local id='' like='' version='' ubuntu='' debian='' key value token
+  [[ $(uname -m) == x86_64 ]] || return 1
+  for key in apt-get apt-cache dpkg systemctl; do command -v "$key" >/dev/null || return 1; done
+  while IFS='=' read -r key value; do
+    value=${value#\"}; value=${value%\"}
+    case $key in
+      ID) id=$value ;; ID_LIKE) like=$value ;; VERSION_CODENAME) version=$value ;;
+      UBUNTU_CODENAME) ubuntu=$value ;; DEBIAN_CODENAME) debian=$value ;;
+    esac
+  done < "${OPENVMS_TEST_OS_RELEASE:-/etc/os-release}" || return 1
+  case $id in
+    ubuntu|debian) docker_family=$id; docker_codename=$version ;;
+    *)
+      local -a families
+      read -r -a families <<< "$like"
+      docker_family='' docker_codename=''
+      for token in "${families[@]}"; do
+        case $token in
+          ubuntu) docker_family=$token; docker_codename=$ubuntu; break ;;
+          debian) docker_family=$token; docker_codename=$debian; break ;;
+        esac
+      done ;;
+  esac
+  [[ -n $docker_family && $docker_codename =~ ^[a-z][a-z0-9-]*$ ]]
+}
+pkg_installed() {
+  LC_ALL=C dpkg -s "$1" 2>/dev/null | grep -Fx 'Status: install ok installed' >/dev/null
+}
+# Retorna: 0 evidência de Engine (reparar, não reinstalar); 1 ausência confirmada
+# (bootstrap); 2 consulta inconclusiva (orientar reparo sem mutar o host).
+engine_evidence() {
+  local pkg load
+  for pkg in docker-ce docker.io moby-engine; do
+    if pkg_installed "$pkg"; then return 0; fi
+  done
+  if command -v dockerd >/dev/null || [[ -e ${OPENVMS_TEST_DOCKER_SOCKET:-/var/run/docker.sock} ]]; then return 0; fi
+  load=$(systemctl show docker.service --property=LoadState --value 2>/dev/null) || return 2
+  [[ -n $load ]] || return 2
+  [[ $load != not-found ]]
+}
+default_docker_context() {
+  [[ -z ${DOCKER_HOST:-}${DOCKER_CONTEXT:-} ]] || return 1
+  local config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+  [[ -e $config ]] || return 0
+  python3 - "$config" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+sys.exit(0 if config.get('currentContext') in (None, '', 'default') else 1)
+PY
+}
+official_policy() {
+  # Usar a seção da versão selecionada, não a mera ocorrência do domínio.
+  local policy=$1 kind=$2 url=$3
+  awk -v kind="$kind:" -v url="$url" -v suite="$docker_codename/stable" '
+    $1 == kind { version=$2 }
+    $1 == "***" && NF == 3 { selected=($2==version); next }
+    NF == 2 && $2 ~ /^[0-9]+$/ { selected=($1==version); next }
+    selected && $1 ~ /^[0-9]+$/ && $2 ~ /^https?:/ {
+      if ($2==url && $3==suite && $4=="amd64") ok=1; else foreign=1
+    }
+    END { exit ! (version!="" && version!="(none)" && ok && !foreign) }
+  ' <<< "$policy"
+}
+docker_cli_official_ce() {
+  local policy binary
+  pkg_installed docker-ce-cli || return 1
+  # A política do apt prova o pacote, não o binário escolhido pelo PATH:
+  # o executável efetivo precisa pertencer ao docker-ce-cli oficial.
+  binary=$(readlink -f -- "$(command -v docker)") || return 1
+  dpkg -S "$binary" 2>/dev/null | grep -Eq '^docker-ce-cli:' || return 1
+  policy=$(LC_ALL=C apt-cache policy docker-ce-cli) || return 1
+  official_policy "$policy" Installed "https://download.docker.com/linux/$docker_family"
+}
+bootstrap_engine() (
+  local policy url tmp_list
+  local -a FS_BOOT=("${PRIV[@]}")
+  url="https://download.docker.com/linux/$docker_family"
+  if command -v curl >/dev/null; then
+    curl -qfsSI --max-time 30 "$url/dists/$docker_codename/Release" >/dev/null || return 1
+  else
+    wget -q --spider --timeout=30 --tries=1 "$url/dists/$docker_codename/Release" || return 1
+  fi
+  policy=$(LC_ALL=C apt-cache policy docker-ce) || return 1
+  if official_policy "$policy" Candidate "$url"; then
+    : # Já há um candidato oficial; não recadastrar a fonte.
+  else
+    if grep -Eq 'Candidate: [^(]' <<< "$policy"; then return 1; fi
+    # Só agora (suporte do codename confirmado por HEAD, sem mutação) o apt toca o host.
+    "${PRIV[@]}" apt-get update &&
+      "${PRIV[@]}" apt-get install -y ca-certificates curl gnupg || return 1
+    command -v curl >/dev/null && command -v gpg >/dev/null || return 1
+    tmp_list=$(mktemp) || return 1
+    trap 'rm -f -- "$tmp_list"' EXIT
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] %s %s stable\n' "$url" "$docker_codename" > "$tmp_list" || return 1
+    "${PRIV[@]}" mkdir -p /etc/apt/keyrings || return 1
+    curl -qfsSL --max-time 30 "$url/gpg" | "${PRIV[@]}" gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg || return 1
+    "${FS_BOOT[@]}" chmod 0644 /etc/apt/keyrings/docker.gpg || return 1
+    "${PRIV[@]}" install -m 0644 "$tmp_list" /etc/apt/sources.list.d/docker.list || return 1
+    "${PRIV[@]}" apt-get update || return 1
+    policy=$(LC_ALL=C apt-cache policy docker-ce) || return 1
+    official_policy "$policy" Candidate "$url" || return 1
+  fi
+  "${PRIV[@]}" apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
+    "${PRIV[@]}" systemctl enable --now docker.service
+)
+daemon_admin() {
+  [[ $endpoint == unix:///var/run/docker.sock ]] &&
+    systemctl is-active --quiet docker.service
+}
+bootstrap_compose_plugin() {
+  local url pkg policy plan
+  bootstrap_host && daemon_admin && priv_prefix || return 1
+  url="https://download.docker.com/linux/$docker_family"
+  for pkg in docker-ce docker-ce-cli; do
+    pkg_installed "$pkg" || return 1
+    policy=$(LC_ALL=C apt-cache policy "$pkg") || return 1
+    official_policy "$policy" Installed "$url" || return 1
+  done
+  policy=$(LC_ALL=C apt-cache policy docker-compose-plugin) || return 1
+  official_policy "$policy" Candidate "$url" || return 1
+  plan=$(LC_ALL=C "${PRIV[@]}" apt-get install --dry-run docker-compose-plugin) || return 1
+  awk '
+    $1=="Inst" { if ($2=="docker-compose-plugin" && $3 !~ /^\[/) plugin++; else bad=1 }
+    $1=="Conf" && $2!="docker-compose-plugin" { bad=1 }
+    $1=="Remv" || $1=="Purg" { bad=1 }
+    END { exit !(plugin==1 && !bad) }
+  ' <<< "$plan" || return 1
+  "${PRIV[@]}" apt-get install -y --no-remove docker-compose-plugin
+}
 [ "$(uname -s)" = Linux ] || die "Somente Linux é suportado."
 (umask 077; mkdir -p -- "$log_dir") || die "Não foi possível criar o diretório de logs em $log_dir."
 log_file="$(mktemp "$log_dir/install.XXXXXXXX.log")" || die "Não foi possível criar o log em $log_dir."
@@ -183,33 +320,72 @@ done
 if [[ ! "$RTSP_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$RTSP_PORT > 65535 )); then
   die "OPENVMS_RTSP_PORT deve estar entre 1 e 65535."
 fi
-for cmd in git docker curl timeout; do
-  command -v "$cmd" >/dev/null || die "Instale $cmd primeiro."
-done
-# Cada consulta ao daemon tem limite próprio.
+for cmd in git timeout; do command -v "$cmd" >/dev/null || die "Instale $cmd primeiro."; done
 docker_probe() { timeout --signal=TERM --kill-after=3s 8s "${DOCKER[@]}" "$@"; }
-case "${DOCKER_HOST:-}" in ''|unix://*) ;; *) die "Use um daemon Docker local com socket Unix." ;; esac
-endpoint="$(timeout 8s docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || die "Não foi possível consultar o contexto Docker."
-if [[ -n "${DOCKER_CONTEXT:-}" || -z "${DOCKER_HOST:-}" ]]; then
-  [[ "$endpoint" == unix://* ]] || die "Use um contexto Docker local com socket Unix."
+case ${DOCKER_HOST:-} in ''|unix://*) ;; *) die 'Use um daemon Docker local com socket Unix.' ;; esac
+has_docker_cli=0
+if command -v docker >/dev/null; then has_docker_cli=1; fi
+if (( ! has_docker_cli )) || { default_docker_context && ! engine_evidence; }; then
+  if ! default_docker_context; then
+    die 'Repare a instalação ou o contexto Docker selecionado; não reinstalarei o Engine.'
+  fi
+  engine_evidence_code=0
+  engine_evidence || engine_evidence_code=$?
+  if (( engine_evidence_code == 2 )); then
+    die 'Não foi possível determinar se existe um Engine Docker neste host. Repare a instalação manualmente; não instalarei por cima.'
+  fi
+  if (( engine_evidence_code == 0 )); then
+    die 'Repare a instalação ou o contexto Docker selecionado; não reinstalarei o Engine.'
+  fi
+  if ! bootstrap_host || ! systemctl show --property=Version --value >/dev/null 2>&1; then
+    die 'Bootstrap exige Debian/Ubuntu compatível x86_64, apt e systemd; instale Docker manualmente.'
+  fi
+  if (( has_docker_cli )) && ! docker_cli_official_ce; then
+    die 'CLI Docker de origem desconhecida e Engine ausente; verifique a origem e instale ou repare o Docker manualmente.'
+  fi
+  command -v curl >/dev/null || command -v wget >/dev/null ||
+    die 'Instale curl ou wget para verificar o suporte da distribuição antes de preparar Docker CE.'
+  priv_prefix || die 'Bootstrap do Docker exige root ou privilégio via sudo.'
+  say 'Preparando Docker Engine e Compose do repositório oficial.'
+  bootstrap_engine || die 'Falha preparando Docker CE; confira a distribuição e o apt ou instale manualmente.'
+  hash -r
+  command -v docker >/dev/null || die 'CLI Docker indisponível após o bootstrap.'
 fi
-if timeout --kill-after=3s 8s docker info >/dev/null 2>&1; then
-  DOCKER=(docker)
+if [[ -n ${DOCKER_CONTEXT:-} || -z ${DOCKER_HOST:-} ]]; then
+  endpoint=$(timeout 8s docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null) ||
+    die 'Não foi possível consultar o contexto Docker. Repare-o antes de continuar.'
+  [[ $endpoint == unix:///* ]] || die 'Use um contexto Docker local com socket Unix.'
 else
-  [[ -z "${DOCKER_CONTEXT:-}${DOCKER_HOST:-}" && "$endpoint" == unix:///var/run/docker.sock ]] || die "O daemon Docker do contexto selecionado não está acessível."
-  require_sudo
-  DOCKER=(sudo docker --host "$endpoint")
+  endpoint=$DOCKER_HOST
+  [[ $endpoint == unix:///* ]] || die 'Use um daemon Docker local com socket Unix.'
 fi
-docker_platform="$(docker_probe info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null)" || die "O daemon Docker não está acessível."
-case "$docker_platform" in linux/x86_64) docker_platform=linux/amd64 ;; esac
-[[ "$docker_platform" == linux/amd64 ]] || die "Plataforma Docker sem imagem publicada: $docker_platform (é necessário linux/amd64)."
-[[ -z "${DOCKER_DEFAULT_PLATFORM:-}" || "$DOCKER_DEFAULT_PLATFORM" == "$docker_platform" ]] || \
+DOCKER=(docker)
+if ! docker_probe info >/dev/null 2>&1; then
+  if [[ -n ${DOCKER_CONTEXT:-}${DOCKER_HOST:-} || $endpoint != unix:///var/run/docker.sock ]] ||
+     ! priv_prefix || (( ${#PRIV[@]} == 0 )); then
+    die 'O daemon Docker selecionado não está acessível. Repare-o; não reinstalarei o Engine.'
+  fi
+  DOCKER=("${PRIV[@]}" docker --host "$endpoint")
+fi
+docker_platform="$(docker_probe info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null)" ||
+  die 'O daemon Docker não está acessível. Repare-o; não reinstalarei o Engine.'
+case $docker_platform in linux/x86_64) docker_platform=linux/amd64 ;; esac
+[[ $docker_platform == linux/amd64 ]] || die "Plataforma Docker sem imagem publicada: $docker_platform (é necessário linux/amd64)."
+[[ -z ${DOCKER_DEFAULT_PLATFORM:-} || $DOCKER_DEFAULT_PLATFORM == "$docker_platform" ]] ||
   die "DOCKER_DEFAULT_PLATFORM difere da plataforma publicada ($docker_platform)."
 for key in COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE COMPOSE_REMOVE_ORPHANS \
     OPENVMS_PG_PASSWORD OPENVMS_PG_URL OVMS_MEDIA_PATH; do
   [[ -z "${!key:-}" ]] || die "$key não pode ser definido no ambiente do instalador. Use apenas a configuração indicada no README."
 done
-docker_probe compose version >/dev/null 2>&1 || die "Plugin Docker Compose ausente."
+if ! compose_version=$(docker_probe compose version 2>&1); then
+  if ! grep -Eqi "unknown command: docker compose|'compose' is not a docker command" <<< "$compose_version" ||
+     pkg_installed docker-compose-plugin; then
+    die 'Falha no plugin Docker Compose do contexto selecionado; repare-o manualmente.'
+  fi
+  say 'Plugin Docker Compose ausente; verificando instalação isolada do mesmo repositório.'
+  bootstrap_compose_plugin || die 'Não há instalação isolada e compatível do plugin Compose; instale-o manualmente.'
+  docker_probe compose version >/dev/null 2>&1 || die 'Plugin Docker Compose indisponível após a instalação.'
+fi
 if [[ -e $INSTALL_DIR/.git || -L $INSTALL_DIR/.git ]]; then
   check_checkout_origin
   say "Instalação existente em $INSTALL_DIR; não alterarei o código automaticamente."
@@ -401,6 +577,7 @@ if [ ! -e "$INSTALL_DIR/conf/config.yaml" ]; then
     die "Arquivo conf/config.yaml ausente."
   fi
 fi
+command -v curl >/dev/null || die 'Instale curl e execute novamente; a verificação HTTP depende dele.'
 pull_deadline=$((SECONDS + PULL_TIMEOUT))
 pull_retried=0
 select_compose "$selected"
