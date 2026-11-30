@@ -37,6 +37,7 @@ cat > "$ROOT/bin/docker" <<'MOCK'
 record() { printf '%s\n' "$*" >> "$MOCK_CALLS"; }
 original="$*"
 unexpected() { record "unexpected docker $original"; exit 96; }
+if [[ ${1:-} == --host ]]; then shift 2; fi
 # O ID local da imagem não é o digest do manifesto no registro.
 image_id() {
   local hash
@@ -46,9 +47,17 @@ image_id() {
 active="${MOCK_ACTIVE_PATH:-$OPENVMS_INSTALL_DIR/.mock-active-image}"
 pulled="$MOCK_CALLS.pulled"
 case "$1 $2" in
-  'compose version') echo 'Docker Compose version v2.39.4'; exit 0 ;;
+  'compose version')
+    case ${COMPOSE_PLUGIN:-present} in
+      broken) echo 'cannot execute Compose plugin' >&2; exit 1 ;;
+      absent)
+        if [[ ! -e $MOCK_STATE/compose ]]; then echo 'docker: unknown command: docker compose' >&2; exit 1; fi ;;
+    esac
+    echo 'Docker Compose version v2.39.4'; exit 0 ;;
   'context inspect') printf '%s\n' "${DOCKER_ENDPOINT:-unix:///var/run/docker.sock}"; exit 0 ;;
   'info '|'info --format'|'info -f')
+    [[ ${DAEMON_DOWN:-0} == 0 ]] || exit 1
+    [[ ( ${INSTALL_ENGINE:-0} == 0 && ${CLI_ONLY:-no} == no ) || -e $MOCK_STATE/docker-started ]] || exit 1
     printf '%s\n' "${DOCKER_PLATFORM:-linux/x86_64}"
     exit 0 ;;
 esac
@@ -250,6 +259,13 @@ case "$1 ${*: -1}" in
     printf 'sudo %s\n' "$*" >> "$MOCK_CALLS"
     exec /usr/bin/sudo -n "$@" ;;
 esac
+case "$1 ${*: -1}" in
+  'install /etc/apt/sources.list.d/docker.list')
+    printf 'repo %s\n' "$(cat "${@: -2:1}")" >> "$MOCK_CALLS"
+    touch "$MOCK_STATE/docker-repo"; exit 0 ;;
+  'mkdir /etc/apt/keyrings') printf 'mkdir %s\n' "$*" >> "$MOCK_CALLS"; exit 0 ;;
+  'chmod /etc/apt/keyrings/docker.gpg') printf '%s\n' "$*" >> "$MOCK_CALLS"; exit 0 ;;
+esac
 exec "$@"
 MOCK
 cat > "$ROOT/bin/ss" <<'MOCK'
@@ -270,11 +286,18 @@ out=/dev/stdout
 while (($#)); do
   case "$1" in
     -o|--output) out="$2"; shift ;;
-    http://*) url="$1" ;;
+    http://*|https://*) url="$1" ;;
   esac
   shift
 done
 case "${url:-}" in
+  https://download.docker.com/linux/*/dists/unsupported/Release)
+    printf 'curl %s\n' "$url" >> "$MOCK_CALLS"
+    printf 'curl: (22) The requested URL returned error: 404\n' >&2
+    exit 22 ;;
+  https://download.docker.com/linux/*/dists/*/Release|https://download.docker.com/linux/*/gpg)
+    printf 'curl %s\n' "$url" >> "$MOCK_CALLS"
+    printf 'fixture\n' > "$out" ;;
   http://127.0.0.1:7101/api/v1/health)
     printf 'http_health\n' >> "$MOCK_CALLS"
     [[ "${API_HTTP_FAIL:-0}" != 1 ]] ;;
@@ -287,6 +310,91 @@ case "${url:-}" in
   *) printf 'unexpected curl %s\n' "${url:-}" >> "$MOCK_CALLS"; exit 96 ;;
 esac
 MOCK
+cat > "$ROOT/bin/apt-get" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+printf 'apt-get %s\n' "$*" >> "$MOCK_CALLS"
+case "$*" in
+  update) ;;
+  'install --dry-run docker-compose-plugin')
+    printf 'Inst docker-compose-plugin (2.39.4 Docker:jammy [amd64])\n'
+    if [[ ${APT_PLUGIN_UPGRADES_ENGINE:-0} == 1 ]]; then printf 'Inst docker-ce [28] (29 Docker:jammy [amd64])\n'; fi ;;
+  'install -y ca-certificates curl gnupg') ;;
+  'install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin')
+    touch "$MOCK_STATE/docker-ce" "$MOCK_STATE/compose"
+    ln -sf -- "$ROOT/bin/docker" "$MOCK_STATE/bin/docker" ;;
+  'install -y --no-remove docker-compose-plugin') touch "$MOCK_STATE/compose" ;;
+  *) exit 96 ;;
+esac
+MOCK
+cat > "$ROOT/bin/dpkg" <<'MOCK'
+#!/usr/bin/env bash
+printf 'dpkg %s\n' "$*" >> "$MOCK_CALLS"
+case "$*" in
+  '-s docker-ce')
+    [[ ${DPKG_ENGINE:-known} == known || -e $MOCK_STATE/docker-ce ]] || exit 1 ;;
+  '-s docker-ce-cli')
+    [[ ${CLI_ONLY:-no} == official || ${DPKG_ENGINE:-known} == known || -e $MOCK_STATE/docker-ce ]] || exit 1 ;;
+  '-s docker.io') [[ ${DPKG_ENGINE:-known} == foreign ]] || exit 1 ;;
+  '-s docker-compose-plugin') [[ -e $MOCK_STATE/compose ]] || exit 1 ;;
+  '-S '*|'--search '*)
+    # Com CLI sombreada no PATH, o binário efetivo não é atribuível ao pacote.
+    [[ ${CLI_SHADOW:-0} == 1 ]] && exit 1
+    printf 'docker-ce-cli: /usr/bin/docker\n' ;;
+  *) exit 1 ;;
+esac
+printf 'Status: install ok installed\n'
+MOCK
+cat > "$ROOT/bin/apt-cache" <<'MOCK'
+#!/usr/bin/env bash
+printf 'apt-cache %s\n' "$*" >> "$MOCK_CALLS"
+if [[ ${DPKG_ENGINE:-known} == absent && ! -e $MOCK_STATE/docker-repo &&
+      ! ( $2 == docker-ce-cli && ${CLI_ONLY:-no} == official ) ]]; then
+  printf '  Installed: (none)\n  Candidate: (none)\n'
+else
+  origin=https://download.docker.com/linux/ubuntu
+  suite=jammy
+  if [[ ${OPENVMS_TEST_OS_RELEASE:-} == "$ROOT/debian" ]]; then
+    origin=https://download.docker.com/linux/debian
+    suite=bookworm
+  fi
+  if [[ ${APT_FOREIGN:-0} == 1 ]]; then origin=https://example.invalid/deb; fi
+  version=2.39.4
+  installed='(none)'
+  if [[ $2 != docker-compose-plugin ]]; then
+    version=29
+    if [[ ${DPKG_ENGINE:-known} == known || ( $2 == docker-ce-cli && ${CLI_ONLY:-no} == official ) ]]; then installed=$version; fi
+  fi
+  printf '  Installed: %s\n  Candidate: %s\n  Version table:\n *** %s 500\n        500 %s %s/stable amd64 Packages\n' \
+    "$installed" "$version" "$version" "$origin" "$suite"
+fi
+MOCK
+cat > "$ROOT/bin/uname" <<'MOCK'
+#!/usr/bin/env bash
+if [[ $* == -m && ${UNSUPPORTED_ARCH:-0} == 1 ]]; then echo aarch64; else exec /usr/bin/uname "$@"; fi
+MOCK
+cat > "$ROOT/bin/systemctl" <<'MOCK'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "$MOCK_CALLS"
+case "$*" in
+  'show --property=Version --value') printf '255\n' ;;
+  'show docker.service --property=LoadState --value')
+    [[ ${LOAD_QUERY:-ok} == fail ]] && exit 1
+    if [[ ${DPKG_ENGINE:-known} == absent && ! -e $MOCK_STATE/docker-ce ]]; then echo not-found; else echo loaded; fi ;;
+  'enable --now docker.service') touch "$MOCK_STATE/docker-started" ;;
+  'is-active --quiet docker.service') [[ ${DAEMON_DOWN:-0} == 0 ]] ;;
+  *) exit 96 ;;
+esac
+MOCK
+cat > "$ROOT/bin/gpg" <<'MOCK'
+#!/usr/bin/env bash
+cat >/dev/null
+printf 'gpg %s\n' "$*" >> "$MOCK_CALLS"
+MOCK
+printf 'ID=ubuntu\nVERSION_CODENAME=jammy\n' > "$ROOT/ubuntu"
+printf 'ID=alpine\nVERSION_CODENAME=edge\n' > "$ROOT/alpine"
+printf 'ID=debian\nVERSION_CODENAME=bookworm\n' > "$ROOT/debian"
+printf 'ID=ubuntu\nVERSION_CODENAME=unsupported\n' > "$ROOT/unsupported"
 chmod +x "$ROOT/bin/"*
 export ROOT SOURCE_DIR CPU_IMAGE GPU_IMAGE IMAGE_SOURCE IMAGE_PREVIEW
 
@@ -324,6 +432,31 @@ run() {
     export PATH="$ROOT/bin:$PATH" OPENVMS_INSTALL_DIR="$install" OPENVMS_MEDIA_DIR="$install/archive"
     export OPENVMS_PULL_TIMEOUT=2 OPENVMS_HEALTH_TIMEOUT=2 OPENVMS_START_TIMEOUT=2
     export XDG_STATE_HOME="$ROOT/$name/state" MOCK_CALLS="$ROOT/$name/calls"
+    export MOCK_STATE="$ROOT/$name/mock-state" OPENVMS_TEST_OS_RELEASE="$ROOT/ubuntu"
+    export OPENVMS_TEST_DOCKER_SOCKET="$ROOT/$name/docker.sock"
+    mkdir -p "$MOCK_STATE/bin"
+    for setting in "$@"; do
+      if [[ $setting == SOCKET_EVIDENCE=1 ]]; then touch "$OPENVMS_TEST_DOCKER_SOCKET"; fi
+    done
+    for setting in "$@"; do
+      [[ $setting == INSTALL_ENGINE=1 || $setting == CLI_ONLY=* || $setting == CLI_SHADOW=1 || $setting == NO_SUDO=1 ]] || continue
+      # PATH sem o comando omitido inclusive quando o runner o tem instalado.
+      for directory in "$ROOT/bin" /usr/bin /bin; do
+        for executable in "$directory/"*; do
+          [[ -x $executable && ! -d $executable ]] || continue
+          case "$setting:${executable##*/}" in INSTALL_ENGINE=1:docker|INSTALL_ENGINE=1:dockerd|CLI_ONLY=*:dockerd|CLI_SHADOW=1:dockerd|NO_SUDO=1:sudo) continue ;; esac
+          ln -s -- "$executable" "$MOCK_STATE/bin/${executable##*/}" 2>/dev/null || true
+        done
+      done
+      if [[ $setting == CLI_SHADOW=1 ]]; then
+        # Divergência PATH×pacote: "docker" wrapper próprio no PATH; o mock dpkg -S
+        # (knob CLI_SHADOW) não o atribui a docker-ce-cli. ln -s não sobrescreve.
+        rm -f -- "$MOCK_STATE/bin/docker"
+        printf '#!/usr/bin/env bash\nexec "%s/bin/docker" "$@"\n' "$ROOT" > "$MOCK_STATE/bin/docker"
+        chmod +x "$MOCK_STATE/bin/docker"
+      fi
+      export PATH="$MOCK_STATE/bin"
+    done
     env "$@" bash "$SOURCE_DIR/install.sh"
   ) > "$ROOT/$name.log" 2>&1 || rc=$?
   if [[ "$expected" == failure ]]; then reason="^Erro:.*($reason)"; fi
@@ -376,6 +509,47 @@ run remote_daemon failure 'contexto Docker local' DOCKER_ENDPOINT=ssh://mock.inv
 assert remote_daemon_no_pull_or_up calls_are remote_daemon '^(pull |up )' ''
 run invalid_variant failure 'OPENVMS_VARIANT' OPENVMS_VARIANT=tpu
 assert invalid_variant_no_pull_or_up calls_are invalid_variant '^(pull |up )' ''
+run engine_ubuntu success 'Instalação validada' INSTALL_ENGINE=1 DPKG_ENGINE=absent
+assert ubuntu_only grep -Eq '^repo .*https://download.docker.com/linux/ubuntu jammy stable$' "$ROOT/engine_ubuntu/calls"
+assert docker_keyring_readable grep -Fxq 'chmod 0644 /etc/apt/keyrings/docker.gpg' "$ROOT/engine_ubuntu/calls"
+assert never_debian assert_absent '/linux/debian' "$ROOT/engine_ubuntu/calls"
+assert engine_mutations calls_are engine_ubuntu '^(apt-get |systemctl enable)' \
+  $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
+run engine_distro failure 'Debian|Ubuntu' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
+run engine_unsupported_codename failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/unsupported"
+assert unsupported_release_checked grep -Fxq 'curl https://download.docker.com/linux/ubuntu/dists/unsupported/Release' "$ROOT/engine_unsupported_codename/calls"
+assert unsupported_no_apt assert_absent '^apt-get' "$ROOT/engine_unsupported_codename/calls"
+run engine_debian success 'Instalação validada' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/debian"
+assert debian_repo grep -Eq '^repo .*https://download.docker.com/linux/debian bookworm stable$' "$ROOT/engine_debian/calls"
+run engine_unsupported_arch failure 'x86_64' INSTALL_ENGINE=1 DPKG_ENGINE=absent UNSUPPORTED_ARCH=1
+run engine_no_sudo failure 'sudo|privilégio' INSTALL_ENGINE=1 DPKG_ENGINE=absent FAIL_SUDO=1
+run engine_remote failure 'socket Unix' INSTALL_ENGINE=1 DPKG_ENGINE=absent DOCKER_HOST=tcp://example.invalid:2376
+run cli_missing_engine_installed failure '[Rr]epar' INSTALL_ENGINE=1 DPKG_ENGINE=known
+run cli_missing_socket_exists failure '[Rr]epar' INSTALL_ENGINE=1 DPKG_ENGINE=absent SOCKET_EVIDENCE=1
+run cli_oficial_sem_engine success 'Instalação validada' CLI_ONLY=official DPKG_ENGINE=absent
+assert official_cli_bootstrap calls_are cli_oficial_sem_engine '^(apt-get |systemctl enable)' \
+  $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
+run cli_desconhecida_sem_engine failure 'CLI Docker.*origem.*manualmente' CLI_ONLY=foreign DPKG_ENGINE=absent
+assert foreign_cli_no_install assert_absent '^apt-get install' "$ROOT/cli_desconhecida_sem_engine/calls"
+# Pacote oficial instalado, mas o "docker" no PATH é de terceiro (divergência PATH×dpkg).
+run cli_sombreada_sem_engine failure 'CLI Docker.*origem.*manualmente' CLI_ONLY=official CLI_SHADOW=1 DPKG_ENGINE=absent
+assert shadow_cli_no_install assert_absent '^apt-get install' "$ROOT/cli_sombreada_sem_engine/calls"
+run engine_evidence_inconclusive failure 'determinar|Repare' INSTALL_ENGINE=1 DPKG_ENGINE=absent LOAD_QUERY=fail
+assert inconclusive_no_mutations assert_absent '^apt-get' "$ROOT/engine_evidence_inconclusive/calls"
+run existing_dead failure '[Rr]epar|daemon' DAEMON_DOWN=1
+run plugin_only success 'Instalação validada' COMPOSE_PLUGIN=absent
+assert plugin_only_mutations calls_are plugin_only '^(repo |gpg |apt-get |systemctl (restart|enable))' \
+  $'apt-get install --dry-run docker-compose-plugin\napt-get install -y --no-remove docker-compose-plugin'
+run plugin_broken failure 'plugin|manual' COMPOSE_PLUGIN=broken
+run plugin_foreign failure 'plugin|manual' COMPOSE_PLUGIN=absent DPKG_ENGINE=foreign
+run plugin_origin failure 'plugin|manual' COMPOSE_PLUGIN=absent APT_FOREIGN=1
+run plugin_upgrade failure 'plugin|manual' COMPOSE_PLUGIN=absent APT_PLUGIN_UPGRADES_ENGINE=1
+run running_untouched success 'Instalação validada' OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
+for name in engine_distro engine_unsupported_arch engine_no_sudo engine_remote cli_missing_engine_installed cli_missing_socket_exists existing_dead \
+  plugin_broken plugin_foreign plugin_origin plugin_upgrade running_untouched; do
+  assert "${name}_no_mutation" assert_absent '^(repo |gpg |apt-get (update|install -y)|systemctl (restart|enable))' "$ROOT/$name/calls"
+done
+assert running_no_policy assert_absent '^apt-cache ' "$ROOT/running_untouched/calls"
 run incompatible_compose failure 'Compose' CONFIG_FAIL=1
 assert incompatible_compose_no_pull_or_up calls_are incompatible_compose '^(pull |up )' ''
 run unsupported_compose_file failure 'COMPOSE_FILE' COMPOSE_FILE=custom.yml
