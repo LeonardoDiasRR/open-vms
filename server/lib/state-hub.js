@@ -41,11 +41,14 @@ function createStateWatcher({ store, conf, hubApi, read = pathState }) {
   };
 
   const verify = async (relPath) => {
+    // `<id>` and `<id>/sub` are the same camera: probe from the BASE id, otherwise a read that arrived as
+    // `<id>/sub` would ask the Hub for `<id>/sub/sub` and never look at the primary (report 12).
+    const base = cameraForPath(relPath);
     // the primary first: ready on it, the /sub needs no other query
-    const ready = (await read(hubApi, relPath)) || (await read(hubApi, relPath + SUB_SUFFIX));
+    const ready = (await read(hubApi, base)) || (await read(hubApi, base + SUB_SUFFIX));
     return ready
-      ? apply(relPath, 'online', null, 'camera online')
-      : apply(relPath, 'offline', 'timeout', 'camera offline: no video in the window');
+      ? apply(base, 'online', null, 'camera online')
+      : apply(base, 'offline', 'timeout', 'camera offline: no video in the window');
   };
 
   return {
@@ -56,13 +59,6 @@ function createStateWatcher({ store, conf, hubApi, read = pathState }) {
       const t = setTimeout(() => { pending.delete(id); verify(relPath).catch(() => {}); }, window);
       t.unref?.(); // like the PTZ dead-man: the watcher does not hold the process
       pending.set(id, t);
-    },
-    // read REFUSED by credential (401 from our callback, with a user/service credential or a token)
-    // The auth callback fires this and forgets, so a failed write must not surface as an unhandled
-    // rejection in the request that is already answering mediamtx.
-    readRefused(relPath, reason) {
-      return apply(relPath, 'error', 'auth_failed', `camera error: ${reason || 'auth_failed'}`)
-        .catch(() => {});
     },
     // §8: revoking access cuts the stream IN PROGRESS. The WHEP session does not carry the OpenVMS
     // user identity (`user` comes empty), so the cut is BY PATH: it expels every consumer of the
