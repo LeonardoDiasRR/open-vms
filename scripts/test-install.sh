@@ -190,6 +190,20 @@ case "$1" in
       *) unexpected ;;
     esac
     case "$*" in
+      *'{{json .Mounts}}'*)
+        case ${MOUNT_STATE:-good} in missing) echo '[]'; exit 0 ;; esac
+        python3 - "$OPENVMS_INSTALL_DIR/.env" "${MOUNT_STATE:-good}" <<'PY'
+import json, pathlib, sys
+source = next(line.split('=', 1)[1] for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
+              if line.startswith('OVMS_MEDIA_PATH='))
+if len(source) > 1 and source[0] == source[-1] and source[0] in "\"'":
+    source = source[1:-1]
+if sys.argv[2] == 'wrong':
+    source = '/other'
+print(json.dumps([{'Type': 'bind', 'Source': source, 'Destination': '/mnt/archive/openvms',
+                  'RW': sys.argv[2] != 'readonly'}]))
+PY
+        ;;
       *'{{.Config.Image}}'*) cat "$active" ;;
       *'{{.Image}}'*)
         ref=$(< "$active")
@@ -216,6 +230,10 @@ case "$1" in
     esac ;;
   exec)
     case "$*" in
+      'exec fake-api sh -c '*'.openvms-write.'*)
+        [[ $2 == fake-api && $3 == sh && $4 == -c && $# == 5 ]] || unexpected
+        record media-write
+        [[ ${MOUNT_STATE:-good} != denied ]] ;;
       *' cat /app/client/dist/index.html') cat "$ROOT/index.html" ;;
       *' sha256sum /app/client/dist/assets/index-fixture.js') sha256sum "$ROOT/index.js" ;;
       *' cat /app/client/dist/assets/index-fixture.js') cat "$ROOT/index.js" ;;
@@ -482,6 +500,11 @@ printf 'nvidia-container-cli %s\n' "$*" >> "$MOCK_CALLS"
 [[ $* == --version && ( ${TOOLKIT:-present} == present || -e $MOCK_STATE/toolkit ) ]] || exit 127
 echo 'nvidia-container-cli 1.18.0'
 MOCK
+cat > "$ROOT/bin/df" <<'MOCK'
+#!/usr/bin/env bash
+[[ $1 == -B1 && $2 == --output=avail && -d ${*: -1} ]] || exit 96
+printf 'Avail\n %s\n' "${DF_BYTES:-100000000000}"
+MOCK
 chmod +x "$ROOT/bin/"*
 export ROOT SOURCE_DIR CPU_IMAGE GPU_IMAGE IMAGE_SOURCE IMAGE_PREVIEW
 
@@ -550,16 +573,82 @@ run() {
       fi
       export PATH="$MOCK_STATE/bin"
     done
-    env "$@" bash "$SOURCE_DIR/install.sh"
+    env "$@" setsid -w bash "$SOURCE_DIR/install.sh" </dev/null
   ) > "$ROOT/$name.log" 2>&1 || rc=$?
-  if [[ "$expected" == failure ]]; then reason="^Erro:.*($reason)"; fi
-  if [[ "$expected" == success && "$rc" != 0 || "$expected" == failure && "$rc" == 0 ]] \
+  case_result "$name" "$expected" "$reason" "$rc"
+}
+case_result() {
+  local name=$1 expected=$2 reason=$3 rc=$4
+  if [[ $expected == failure ]]; then reason="^Erro:.*($reason)"; fi
+  if [[ $expected == success && $rc != 0 || $expected == failure && $rc == 0 ]] \
     || ! grep -Eiq "$reason" "$ROOT/$name.log" || grep -Eq '^(build$|unexpected )' "$ROOT/$name/calls"; then
     printf 'FAIL %s (exit %s; expected %s; see %s/%s.log)\n' "$name" "$rc" "$reason" "$ROOT" "$name"
     failures=$((failures + 1))
   else
     printf 'PASS %s (exit %s)\n' "$name" "$rc"
   fi
+}
+run_prompt() {
+  local name=$1 expected=$2 reason=$3 cwd=$4 prompt_count=$5 rc=0
+  shift 5
+  mkdir -p "$ROOT/$name/mock-state"
+  : > "$ROOT/$name/calls"
+  (
+    cd -- "$cwd"
+    env -i HOME="$HOME" PATH="$ROOT/bin:/usr/bin:/bin" ROOT="$ROOT" SOURCE_DIR="$SOURCE_DIR" \
+      CPU_IMAGE="$CPU_IMAGE" GPU_IMAGE="$GPU_IMAGE" IMAGE_PREVIEW="$IMAGE_PREVIEW" IMAGE_SOURCE="$IMAGE_SOURCE" \
+      OPENVMS_INSTALL_DIR="$ROOT/$name/app" XDG_STATE_HOME="$ROOT/$name/state" \
+      MOCK_STATE="$ROOT/$name/mock-state" MOCK_CALLS="$ROOT/$name/calls" \
+      OPENVMS_VARIANT=cpu OPENVMS_PULL_TIMEOUT=3 OPENVMS_HEALTH_TIMEOUT=3 OPENVMS_START_TIMEOUT=3 \
+      "$@" python3 - "$ROOT/$name/answers" "$prompt_count" <<'PY'
+import os, pathlib, select, subprocess, sys, time
+answers = pathlib.Path(sys.argv[1])
+count = int(sys.argv[2])
+rows = answers.read_bytes().splitlines() if answers.exists() else []
+assert len(rows) == count
+command = """bash -o pipefail -c 'cat -- "$SOURCE_DIR/install.sh" | bash'"""
+p = subprocess.Popen(['setsid', '-w', 'script', '-qec', command, '/dev/null'],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+token = 'Diretório de gravações [padrão:'.encode()
+pending = b''
+seen = 0
+deadline = time.monotonic() + 30
+try:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([p.stdout], [], [], remaining)[0]:
+            raise RuntimeError('timeout no PTY')
+        chunk = os.read(p.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+        pending += chunk
+        while token in pending:
+            _, pending = pending.split(token, 1)
+            if seen >= count:
+                raise RuntimeError('prompt inesperado')
+            env = pathlib.Path(os.environ['OPENVMS_INSTALL_DIR']) / '.env'
+            if os.path.lexists(env):
+                raise RuntimeError('.env publicado antes do último prompt')
+            answer = rows[seen]
+            p.stdin.write(b'\x04' if answer == b'<EOF>' else answer + b'\n')
+            p.stdin.flush()
+            seen += 1
+        pending = pending[-len(token):]
+    rc = p.wait(timeout=5)
+    if count != seen:
+        raise RuntimeError(f'esperava {count} prompts, recebi {seen}')
+except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+    print(f'Falha no harness: {e}', file=sys.stderr)
+    p.kill()
+    p.wait()
+    sys.exit(200)
+sys.exit(rc)
+PY
+  ) > "$ROOT/$name.log" 2>&1 || rc=$?
+  assert "${name}_pty_protocol" test "$rc" != 200
+  case_result "$name" "$expected" "$reason" "$rc"
 }
 fixture() { "$ROOT/bin/git" clone "$ROOT/$1/app"; }
 
@@ -766,7 +855,7 @@ run stale_asset failure 'interface|Estático|asset' JS_SPA_FALLBACK=1
 assert stale_asset_was_requested grep -Fxq asset "$ROOT/stale_asset/calls"
 run wrong_api_image failure 'API.*(imagem|digest)' WRONG_API_IMAGE_ID=1
 assert image_mismatch_checked_after_up calls_are wrong_api_image '^up ' 'up cpu'
-run wrong_revision failure 'revisão da imagem.*deploy/images\.env' IMAGE_REVISION=outdated
+run wrong_revision failure 'imagem publicada não carrega os metadados exigidos.*scripts/verify-images\.sh' IMAGE_REVISION=outdated
 assert revision_mismatch_blocks_up calls_are wrong_revision '^(pull |up )' 'pull cpu'
 run slow_daemon failure 'Timeout ao consultar o serviço dist' SLOW_PS=1
 run startup_timeout failure 'Inicialização dos serviços falhou \(código 124\)' SLOW_UP=1
@@ -917,6 +1006,81 @@ for name in root_readable root_unreadable root_wrong_origin root_git_include roo
 done
 assert root_readable_owner_preserved test "$(stat -c %u "$PROTECTED/root_readable")" = 0
 assert git_global_not_written test ! -e "$ROOT/git-home/.gitconfig"
+operator_cwd="$ROOT/operator"
+mkdir -p "$operator_cwd/blocked"
+chmod 555 "$operator_cwd/blocked"
+touch "$operator_cwd/file"
+mkdir "$operator_cwd/resolved:bad"
+ln -s 'resolved:bad' "$operator_cwd/link"
+answer_rows() {
+  local name=$1
+  shift
+  mkdir -p "$ROOT/$name"
+  printf '%s\n' "$@" > "$ROOT/$name/answers"
+}
+expect_media() { assert "$1_path" grep -Fxq "OVMS_MEDIA_PATH=$2" "$ROOT/$1/app/.env"; }
+answer_rows enter ''
+answer_rows eof '<EOF>'
+answer_rows relative '../relative-archive'
+answer_rows spaces 'recordings camera 1'
+answer_rows reprompt file file/child blocked/new 'invalid,media' ' leading' link clean
+for name in enter eof relative spaces; do run_prompt "$name" success 'Instalação validada' "$operator_cwd" 1; done
+run_prompt reprompt success 'Instalação validada' "$operator_cwd" 7
+expect_media enter "$ROOT/enter/app/archive"
+expect_media eof "$ROOT/eof/app/archive"
+expect_media relative "$ROOT/relative-archive"
+expect_media spaces "$operator_cwd/recordings camera 1"
+expect_media reprompt "$operator_cwd/clean"
+assert created_media_mode test "$(stat -c %u:%g:%a "$operator_cwd/clean")" = "$(id -u):$(id -g):700"
+run no_tty success 'Instalação validada' -u OPENVMS_MEDIA_DIR
+expect_media no_tty "$ROOT/no_tty/app/archive"
+assert no_tty_no_prompt assert_absent 'Diretório de gravações \[padrão:' "$ROOT/no_tty.log"
+fixture eof_invalid
+touch "$ROOT/eof_invalid/app/archive"
+answer_rows eof_invalid '<EOF>'
+run_prompt eof_invalid failure 'não é um diretório' "$operator_cwd" 1
+assert eof_invalid_no_env test ! -e "$ROOT/eof_invalid/app/.env"
+run_prompt defined success 'Instalação validada' "$operator_cwd" 0 OPENVMS_MEDIA_DIR="$ROOT/defined/media"
+run_prompt empty success 'Instalação validada' "$operator_cwd" 0 OPENVMS_MEDIA_DIR=
+expect_media defined "$ROOT/defined/media"
+expect_media empty "$ROOT/empty/app/archive"
+fixture keep_env
+mkdir "$ROOT/keep_env/app/archive"
+chmod 751 "$ROOT/keep_env/app/archive"
+before=$(stat -c %u:%g:%a "$ROOT/keep_env/app/archive")
+printf 'OPENVMS_PG_PASSWORD=fixture\nOPENVMS_PG_URL=postgres://fixture\nOVMS_MEDIA_PATH=%s\n' "$ROOT/keep_env/app/archive" > "$ROOT/keep_env/app/.env"
+cp "$ROOT/keep_env/app/.env" "$ROOT/keep_env.before"
+run_prompt keep_env success 'Instalação validada' "$operator_cwd" 0
+assert old_media_stat test "$(stat -c %u:%g:%a "$ROOT/keep_env/app/archive")" = "$before"
+assert old_env_preserved cmp -s "$ROOT/keep_env.before" "$ROOT/keep_env/app/.env"
+run_prompt keep_env failure 'OPENVMS_MEDIA_DIR difere' "$operator_cwd" 0 OPENVMS_MEDIA_DIR="$ROOT/other"
+run_prompt stack_no_env failure 'Restaure a configuração original' "$operator_cwd" 0 EXISTING_STACK=1
+run_prompt volumes_no_env failure 'Restaure a configuração original' "$operator_cwd" 0 EXISTING_VOLUME=1
+run newline_path failure 'caminho absoluto|caracter' OPENVMS_MEDIA_DIR=$'/some\npath'
+run under_file failure 'diretório' OPENVMS_MEDIA_DIR="$operator_cwd/file/child"
+run srv_equivalent success 'Instalação validada' OPENVMS_MEDIA_DIR="$PROTECTED/srv-media"
+expect_media srv_equivalent "$PROTECTED/srv-media"
+assert managed_owner test "$(stat -c %u:%g:%a "$PROTECTED/srv-media")" = "$(id -u):$(id -g):700"
+assert checkout_fs_restored assert_absent '^sudo (mktemp|tee|ln) ' "$ROOT/srv_equivalent/calls"
+run below_threshold success 'Instalação validada' DF_BYTES=99999999999
+run at_threshold success 'Instalação validada' DF_BYTES=100000000000
+assert below_bytes grep -Fq '99999999999 bytes' "$ROOT/below_threshold.log"
+assert threshold_bytes grep -Fq '100000000000 bytes' "$ROOT/at_threshold.log"
+assert below_warn grep -Fq 'Aviso:' "$ROOT/below_threshold.log"
+assert threshold_no_warn assert_absent 'Aviso:' "$ROOT/at_threshold.log"
+for mount in missing wrong readonly denied; do
+  name="mount_$mount"
+  fixture "$name"
+  mkdir "$ROOT/$name/app/archive"
+  printf 'saved\n' > "$ROOT/$name/app/archive/data"
+  printf 'OPENVMS_PG_PASSWORD=fixture\nOPENVMS_PG_URL=postgres://fixture\nOVMS_MEDIA_PATH=%s\n' "$ROOT/$name/app/archive" > "$ROOT/$name/app/.env"
+  cp "$ROOT/$name/app/.env" "$ROOT/$name.env"
+  run "$name" failure 'montagem.*gravável' MOUNT_STATE="$mount"
+  assert "${name}_no_success" assert_absent 'Instalação validada' "$ROOT/$name.log"
+  assert "${name}_keeps_env" cmp -s "$ROOT/$name.env" "$ROOT/$name/app/.env"
+  assert "${name}_keeps_data" grep -Fxq saved "$ROOT/$name/app/archive/data"
+done
+assert denied_exercised_service_user grep -Fxq media-write "$ROOT/mount_denied/calls"
 if ((failures)); then
   printf '%s teste(s) falharam; logs: %s\n' "$failures" "$ROOT"
   exit 1
