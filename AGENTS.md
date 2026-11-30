@@ -1,5 +1,17 @@
 # OpenVMS contributor instructions
 
+## Read the code graph at the start of every session
+
+Before touching code, load the `code-review-graph` knowledge graph (stored in `.code-review-graph/`, gitignored):
+
+1. `code-review-graph status` — confirm the graph exists and note the build commit.
+2. If the build commit differs from `git rev-parse HEAD`, run `code-review-graph update` first (incremental re-parse of changed files).
+3. Use the graph instead of blind grep when exploring:
+   - `code-review-graph architecture` — module/community overview.
+   - `code-review-graph search "<symbol>"` / `query` — find symbols and call relationships.
+   - `code-review-graph impact <file-or-symbol>` — blast radius before changing anything.
+   - `code-review-graph detect-changes` — change-impact report for the working tree.
+
 ## Publish both Docker images for each source change
 
 Each source code update requires new CPU and NVIDIA GPU images. GHCR is the GitHub Container Registry.
