@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { diskNotice, applyDiskGate } = require('./disk-gate');
+const { runDiskRemediation, applyDiskGate } = require('./disk-gate');
 
 test('limited: the ingest is cut first, motion is unarmed, then one warning', async () => {
   const calls = [];
@@ -27,14 +27,6 @@ test('not limited: only rearm runs and no warning is emitted', async () => {
   assert.deepEqual(calls, ['rearm']);
 });
 
-test('diskNotice: the text belongs to a measured new limit hit only', () => {
-  assert.equal(diskNotice({ measured: true, limited: true, before: false, usedPercent: 97, limit: 90 }),
-    'recordings interrupted: disk at 97% (limit 90%)');
-  assert.equal(diskNotice({ measured: true, limited: true, before: true, usedPercent: 97, limit: 90 }), null);
-  assert.equal(diskNotice({ measured: false, limited: true, before: false, usedPercent: null, limit: 90 }), null);
-  assert.equal(diskNotice({ measured: true, limited: false, before: false, usedPercent: 10, limit: 90 }), null);
-});
-
 test('the warning never runs when the cut fails', async () => {
   let warned = false;
   await assert.rejects(applyDiskGate({
@@ -44,4 +36,27 @@ test('the warning never runs when the cut fails', async () => {
     warn: async () => { warned = true; },
   }), /worker stop failed/);
   assert.equal(warned, false);
+});
+
+test('overlapping remediations cut before warning and warn exactly once', async () => {
+  const order = [];
+  const disk = { limited: false, used_percent: null, total_bytes: null, free_bytes: null, error: null };
+  let inRearmA;
+  const aRearm = new Promise((resolve) => { inRearmA = resolve; });
+  let releaseA;
+  const paused = new Promise((resolve) => { releaseA = resolve; });
+  let measurements = 0;
+  const measure = async () => (++measurements === 1
+    ? { blocks: 100, bavail: 90, bsize: 1 }     // 10% used
+    : { blocks: 100, bavail: 10, bsize: 1 });   // 90% used
+  const deps = (overrides) => ({ disk, measure, limit: () => 80,
+    cut: () => order.push('cut'), unarm: () => order.push('unarm'),
+    warn: (m) => order.push('warn:' + m), ...overrides });
+  const runA = runDiskRemediation(deps({ rearm: () => { order.push('rearm'); inRearmA(); return paused; } }));
+  await aRearm;
+  await runDiskRemediation(deps({ rearm: () => { throw new Error('must not rearm'); } }));
+  releaseA();
+  await runA;
+  assert.deepEqual(order, ['rearm', 'cut', 'unarm',
+    'warn:recordings interrupted: disk at 90% (limit 80%)']);
 });
