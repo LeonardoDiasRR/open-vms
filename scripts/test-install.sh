@@ -64,6 +64,7 @@ case "$1 $2" in
       count_file="$MOCK_STATE/runtime-query-count"
       count=$(( $(cat "$count_file" 2>/dev/null || echo 0) + 1 ))
       printf '%s' "$count" > "$count_file"
+      record "runtime-query $count"
       case ${RUNTIME_QUERY_FAIL:-0} in
         1) exit 1 ;;
         second) (( count == 2 )) && exit 1 ;;
@@ -332,8 +333,11 @@ case "${url:-}" in
   http://127.0.0.1:7102/assets/index-fixture.js)
     printf 'asset\n' >> "$MOCK_CALLS"
     if [[ "${JS_SPA_FALLBACK:-0}" == 1 ]]; then cat "$ROOT/index.html" > "$out"; else cat "$ROOT/index.js" > "$out"; fi ;;
-  https://nvidia.github.io/libnvidia-container/gpgkey) echo key ;;
+  https://nvidia.github.io/libnvidia-container/gpgkey)
+    printf 'curl %s\n' "$url" >> "$MOCK_CALLS"
+    echo key ;;
   https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list)
+    printf 'curl %s\n' "$url" >> "$MOCK_CALLS"
     echo 'deb https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /' ;;
   *) printf 'unexpected curl %s\n' "${url:-}" >> "$MOCK_CALLS"; exit 96 ;;
 esac
@@ -676,14 +680,26 @@ run driver_smi_only failure 'driver NVIDIA' OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1
 assert explicit_cpu_no_nvidia assert_absent '^nvidia-' "$ROOT/driver_absent_cpu/calls"
 run toolkit_install success 'Instalação validada' NVIDIA_PRESENT=1 TOOLKIT=absent GPG=absent
 assert correct_packages calls_are toolkit_install '^apt-get install' $'apt-get install -y gnupg\napt-get install -y nvidia-container-toolkit'
-assert nvidia_keyring_readable grep -Fxq 'chmod 0644 /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg' "$ROOT/toolkit_install/calls"
+assert nvidia_keyring_readable calls_are toolkit_install \
+  '^(curl https://nvidia\.github\.io/libnvidia-container/(gpgkey|stable/deb/nvidia-container-toolkit\.list)|chmod .*nvidia-container-toolkit-keyring\.gpg|nvidia-repo|apt-get install -y nvidia-container-toolkit)$' \
+  $'curl https://nvidia.github.io/libnvidia-container/gpgkey\nchmod 0644 /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg\ncurl https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list\nnvidia-repo\napt-get install -y nvidia-container-toolkit'
 assert runtime_already_present assert_absent '^systemctl restart docker' "$ROOT/toolkit_install/calls"
 run toolkit_partial success 'Instalação validada' NVIDIA_PRESENT=1 TOOLKIT=partial
-assert toolkit_partial_install grep -Fxq 'apt-get install -y nvidia-container-toolkit' "$ROOT/toolkit_partial/calls"
+assert toolkit_partial_install calls_are toolkit_partial \
+  '^(curl https://nvidia\.github\.io/libnvidia-container/(gpgkey|stable/deb/nvidia-container-toolkit\.list)|chmod .*nvidia-container-toolkit-keyring\.gpg|nvidia-repo|apt-get install -y nvidia-container-toolkit)$' \
+  $'curl https://nvidia.github.io/libnvidia-container/gpgkey\nchmod 0644 /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg\ncurl https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list\nnvidia-repo\napt-get install -y nvidia-container-toolkit'
 run runtime_restore success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent
 assert runtime_restarted grep -Fxq 'systemctl restart docker.service' "$ROOT/runtime_restore/calls"
 run runtime_recheck_transient success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent RUNTIME_QUERY_FAIL=second
-assert transient_recheck_single_restart calls_are runtime_recheck_transient '^systemctl restart docker' $'systemctl restart docker.service'
+transient_recheck_evidence() {
+  local calls="$ROOT/runtime_recheck_transient/calls" restarts queries restart_line
+  restarts=$(grep -c '^systemctl restart docker' "$calls" || true)
+  queries=$(grep -c '^runtime-query ' "$calls" || true)
+  restart_line=$(grep -n '^systemctl restart docker.service$' "$calls" | head -n 1 | cut -d: -f1 || true)
+  [[ $restarts == 1 && $queries -ge 2 && -n $restart_line ]] || return 1
+  tail -n +"$((restart_line + 1))" "$calls" | grep -q '^runtime-query '
+}
+assert transient_recheck_single_restart transient_recheck_evidence
 assert transient_recheck_continues_gpu calls_are runtime_recheck_transient '^(pull |up )' $'pull gpu api\npull gpu\nup gpu'
 run cdi_generate success 'Instalação validada' NVIDIA_PRESENT=1 CDI_STATE=header
 assert generated_cdi grep -Fxq 'nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml' "$ROOT/cdi_generate/calls"
