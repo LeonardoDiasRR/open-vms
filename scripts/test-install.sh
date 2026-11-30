@@ -143,7 +143,7 @@ case "$1" in
   run)
     record 'probe gpu'
     padded=" $* "
-    for arg in '--rm' '--network none' '--gpus 1' '--pull never' '--entrypoint ffmpeg' "$GPU_IMAGE" h264_nvenc; do
+    for arg in '--rm' '--network none' '--gpus 1' '--pull never' '--entrypoint ffmpeg' "$GPU_IMAGE" '-f lavfi -i color=c=black:s=320x240:r=5' h264_nvenc; do
       [[ "$padded" == *" $arg "* ]] || unexpected
     done
     [[ "$padded" != *' -v '* && "$padded" != *' --volume '* && "$padded" != *' --volume='* && "$padded" != *' --mount '* && "$padded" != *' --mount='* ]] || unexpected
@@ -266,6 +266,11 @@ assert() {
     printf 'FAIL %s\n' "$name"; failures=$((failures + 1))
   fi
 }
+assert_absent() {
+  local result=0
+  grep -Eq -- "$1" "$2" || result=$?
+  [[ $result == 1 ]]
+}
 calls_are() {
   local name="$1" pattern="$2" expected="$3" actual
   actual=$(grep -E "$pattern" "$ROOT/$name/calls" || true)
@@ -310,6 +315,11 @@ assert auto_gpu_order calls_are auto_gpu '^(nvidia-smi|pull |probe |up )' $'nvid
 run explicit_gpu success 'Instalação validada' OPENVMS_VARIANT=gpu
 assert explicit_gpu_skips_host_probe calls_are explicit_gpu '^(nvidia-smi|pull |probe |up )' $'pull gpu api\nprobe gpu\npull gpu\nup gpu'
 capability_error='NVENC|NVIDIA Container Toolkit|driver NVIDIA'
+cdi_error='docker: failed to discover GPU vendor from CDI: no known GPU vendor found'
+run auto_cdi success 'Instalação validada' NVIDIA_PRESENT=1 PROBE_EXIT=125 PROBE_ERROR="$cdi_error"
+assert auto_cdi_order calls_are auto_cdi '^(pull |probe |up )' $'pull gpu api\nprobe gpu\npull cpu\nup cpu'
+run explicit_cdi failure "$capability_error" OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 PROBE_EXIT=125 PROBE_ERROR="$cdi_error"
+assert explicit_cdi_order calls_are explicit_cdi '^(pull |probe |up )' $'pull gpu api\nprobe gpu'
 run auto_fallback success 'Instalação validada' NVIDIA_PRESENT=1 PROBE_EXIT=1 PROBE_ERROR='Cannot load libnvidia-encode.so.1'
 assert fallback_uses_cpu calls_are auto_fallback '^(pull |probe |up )' $'pull gpu api\nprobe gpu\npull cpu\nup cpu'
 assert fallback_has_diagnostic grep -Eiq 'sonda|NVENC|GPU.*CPU' "$ROOT/auto_fallback.log"
@@ -456,6 +466,9 @@ printf '%s\n' "$GPU_IMAGE" > "$app/.mock-active-image"
 run active_gpu_unavailable failure "$capability_error" OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive" \
   NVIDIA_PRESENT=1 PROBE_EXIT=1 PROBE_ERROR='No NVENC capable devices found'
 assert active_gpu_never_falls_back calls_are active_gpu_unavailable '^(pull |probe |up )' $'pull gpu api\nprobe gpu'
+run active_cdi failure "$capability_error" OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive" \
+  NVIDIA_PRESENT=1 PROBE_EXIT=125 PROBE_ERROR="$cdi_error"
+assert active_cdi_order calls_are active_cdi '^(pull |probe |up )' $'pull gpu api\nprobe gpu'
 printf '%s\n' 'openvms-api:local' > "$app/.mock-active-image"
 run active_local_build failure 'migra|build local|imagem local' OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive"
 assert local_build_never_replaced calls_are active_local_build '^(pull |up )' ''
