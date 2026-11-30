@@ -8,13 +8,16 @@ const CAMERA = {
   recordSource: 'rtsp://hub/cam-1', outDir: '/rec/prof-1', base: '/rec', sensitivity: 5,
 };
 
-function rig({ detectorAlive = true, prerollAlive = true } = {}) {
+function rig() {
   const calls = [];
-  const preroll = { running: () => prerollAlive,
-    start: async () => calls.push('preroll.start'), stop: async () => calls.push('preroll.stop') };
+  let prerollUp = false, detectorUp = false;
+  const preroll = { running: () => prerollUp, die: () => { prerollUp = false; },
+    start: async () => { calls.push('preroll.start'); prerollUp = true; },
+    stop: async () => { calls.push('preroll.stop'); prerollUp = false; } };
   const motion = new MotionRecording({
-    detector: { running: () => detectorAlive,
-      start: async () => calls.push('detector.start'), stop: async () => calls.push('detector.stop') },
+    detector: { running: () => detectorUp,
+      start: async () => { calls.push('detector.start'); detectorUp = true; },
+      stop: async () => { calls.push('detector.stop'); detectorUp = false; } },
     preroll,
     ingest: { start: () => calls.push('ingest.start'), stop: () => calls.push('ingest.stop') },
   });
@@ -41,8 +44,9 @@ test('arm with a changed input restarts the camera', async () => {
 });
 
 test('arm recovers a dead pre-recording', async () => {
-  const { motion, calls } = rig({ prerollAlive: false });
+  const { motion, calls, preroll } = rig();
   await motion.arm(CAMERA);
+  preroll.die(); // the buffer process died after arming
   calls.length = 0;
   await motion.arm(CAMERA);
   assert.ok(calls.includes('preroll.start'));
@@ -75,8 +79,9 @@ test('an identical rearm while recording does not touch the processes', async ()
   const { motion, calls, preroll } = rig();
   preroll.promote = () => Promise.resolve(['seg']);
   await motion.arm(CAMERA);
-  await motion._onMotion(motion.cameras.get('cam-1'));
+  await motion._onMotion(motion.cameras.get('cam-1')); // transitions to `recording` and stops the buffer
   assert.equal(motion.stateOf('cam-1'), 'recording');
+  assert.ok(!preroll.running()); // the buffer is down on purpose while recording
   calls.length = 0;
   assert.deepEqual(await motion.arm(CAMERA), { armed: true });
   assert.deepEqual(calls, []);
@@ -127,4 +132,25 @@ test('a real rearm waits for the in-flight promotion before restarting', async (
   const start = calls.indexOf('preroll.start');
   assert.ok(stop !== -1 && start !== -1 && stop < start);
   assert.equal(calls.lastIndexOf('preroll.stop'), stop); // no stop hits the new buffer
+  // the invalidated entry must not open a session under the old configuration either
+  assert.ok(!calls.includes('ingest.start'));
+});
+
+test('arm bails out when the disk limit closes during the promotion wait', async () => {
+  const { motion, calls, preroll } = rig();
+  let finish;
+  preroll.promote = () => new Promise((resolve) => { finish = resolve; });
+  await motion.arm(CAMERA);
+  calls.length = 0;
+  const moving = motion._onMotion(motion.cameras.get('cam-1'));
+  const rearming = motion.arm({ ...CAMERA, sensitivity: 7 });
+  await new Promise((resolve) => setImmediate(resolve));
+  motion.diskLimited = () => true;
+  finish([]);
+  assert.deepEqual(await rearming, { armed: false });
+  await moving;
+  assert.equal(motion.stateOf('cam-1'), 'off'); // the stale entry is disarmed, nothing left running
+  assert.ok(!calls.includes('preroll.start'));
+  assert.ok(!calls.includes('detector.start'));
+  assert.ok(!calls.includes('ingest.start'));
 });

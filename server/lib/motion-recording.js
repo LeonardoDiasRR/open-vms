@@ -34,9 +34,12 @@ class MotionRecording {
     // The continuous worker of the same profile survives a mode switch; `disarm` only stops the ingest the
     // motion entry owns, so the first motion arming has to stop it here.
     if (!current) this.ingest.stop(profileId);
+    if (current) current.invalidated = true; // the in-flight promotion must never reopen the ingest (review 2)
     // the promotion in flight cleans up by cameraId (preroll.js drops the buffer on stop): let it finish
     // before this disarm + preroll.start or the old cleanup kills the fresh buffer (report 16, review 1)
     await (this.promoting.get(cameraId) || Promise.resolve()).catch(() => {});
+    // the wait yields: the disk may have closed meanwhile — disarm the stale entry and refuse
+    if (this.diskLimited()) { await this.disarm(cameraId).catch(() => {}); return { armed: false }; }
     await this.disarm(cameraId).catch(() => {});
     const c = { cameraId, profileId, detectSource, recordSource, outDir, base, sensitivity,
       state: 'idle', stopHandle: null };
@@ -66,8 +69,8 @@ class MotionRecording {
     } finally {
       if (this.promoting.get(c.cameraId) === promoting) this.promoting.delete(c.cameraId);
     }
-    // the promotion awaits: the disk may have closed or the camera may have been disarmed meanwhile
-    if (this.cameras.get(c.cameraId) !== c || c.state !== 'recording' || this.diskLimited()) return;
+    // the promotion awaits: the disk may have closed, the camera disarmed, or a rearm invalidated this entry
+    if (this.cameras.get(c.cameraId) !== c || c.invalidated || c.state !== 'recording' || this.diskLimited()) return;
     this.ingest.start(c.profileId, { source: c.recordSource, outDir: c.outDir, maxSessions: 90 });
   }
 
