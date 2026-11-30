@@ -388,7 +388,8 @@ case "$*" in
     if [[ ${DPKG_ENGINE:-known} == absent && ! -e $MOCK_STATE/docker-ce ]]; then echo not-found; else echo loaded; fi ;;
   'enable --now docker.service') touch "$MOCK_STATE/docker-started" ;;
   'is-active --quiet docker.service') [[ ${DAEMON_DOWN:-0} == 0 ]] ;;
-  *) exit 96 ;;
+  # Fail-fechado: toda forma não modelada (ex.: flags antes do subcomando) é falha do caso.
+  *) printf 'unexpected systemctl %s\n' "$*" >> "$MOCK_CALLS"; exit 96 ;;
 esac
 MOCK
 cat > "$ROOT/bin/gpg" <<'MOCK'
