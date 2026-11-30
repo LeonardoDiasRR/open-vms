@@ -268,8 +268,10 @@ bootstrap_engine() (
   else
     if grep -Eq 'Candidate: [^(]' <<< "$policy"; then return 1; fi
     # Só agora (suporte do codename confirmado por HEAD, sem mutação) o apt toca o host.
+    # sudo env_reset não preserva o export global: as instalações que rodam dpkg
+    # carregam DEBIAN_FRONTEND no lado privilegiado.
     "${PRIV[@]}" apt-get update &&
-      "${PRIV[@]}" apt-get install -y ca-certificates curl gnupg || return 1
+      "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg || return 1
     command -v curl >/dev/null && command -v gpg >/dev/null || return 1
     tmp_list=$(mktemp) || return 1
     trap 'rm -f -- "$tmp_list"' EXIT
@@ -291,7 +293,7 @@ bootstrap_engine() (
   # O plano não pode remover pacotes do host (ex.: containerd/runc de distro em nós Kubernetes).
   plan=$(LC_ALL=C "${PRIV[@]}" apt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin) || return 1
   if grep -Eq '^(Remv|Purg)' <<< "$plan"; then return 1; fi
-  "${PRIV[@]}" apt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
+  "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
     "${PRIV[@]}" systemctl enable --now docker.service
 )
 daemon_admin() {
@@ -316,7 +318,7 @@ bootstrap_compose_plugin() {
     $1=="Remv" || $1=="Purg" { bad=1 }
     END { exit !(plugin==1 && !bad) }
   ' <<< "$plan" || return 1
-  "${PRIV[@]}" apt-get install -y --no-remove docker-compose-plugin
+  "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-compose-plugin
 }
 [ "$(uname -s)" = Linux ] || die "Somente Linux é suportado."
 (umask 077; mkdir -p -- "$log_dir") || die "Não foi possível criar o diretório de logs em $log_dir."

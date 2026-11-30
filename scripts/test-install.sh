@@ -284,6 +284,13 @@ case "$1 ${*: -1}" in
     grep -Fq 'signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg' "${@: -2:1}" || exit 96
     printf 'nvidia-repo\n' >> "$MOCK_CALLS"; exit 0 ;;
 esac
+case "$*" in
+  # As instalações que executam dpkg ("install -y") devem chegar env-prefixed ao
+  # lado privilegiado; o registro expõe a forma nua para a regressão falhar.
+  # O dry-run legível dispensa env (dpkg não roda) e não é registrado aqui.
+  'env DEBIAN_FRONTEND=noninteractive apt-get install '*|'apt-get install -y '*)
+    printf 'sudo %s\n' "$*" >> "$MOCK_CALLS" ;;
+esac
 exec "$@"
 MOCK
 cat > "$ROOT/bin/ss" <<'MOCK'
@@ -599,6 +606,12 @@ assert docker_keyring_readable calls_are engine_ubuntu \
 assert never_debian assert_absent '/linux/debian' "$ROOT/engine_ubuntu/calls"
 assert engine_mutations calls_are engine_ubuntu '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
   $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\napt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
+# O sudo env_reset descarta o export global: cada instalação que roda dpkg deve
+# carregar DEBIAN_FRONTEND no lado privilegiado (forma env-prefixed registrada).
+assert ca_install_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg' "$ROOT/engine_ubuntu/calls"
+assert engine_apply_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin' "$ROOT/engine_ubuntu/calls"
 run engine_distro failure 'Debian|Ubuntu' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
 run engine_unsupported_codename failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/unsupported"
 assert unsupported_release_checked grep -Fxq 'curl https://download.docker.com/linux/ubuntu/dists/unsupported/Release' "$ROOT/engine_unsupported_codename/calls"
@@ -635,6 +648,12 @@ run plugin_only success 'Instalação validada' COMPOSE_PLUGIN=absent
 assert plugin_only_mutations calls_are plugin_only \
   '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
   $'apt-get install --dry-run docker-compose-plugin\napt-get install -y --no-remove docker-compose-plugin'
+assert compose_install_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-compose-plugin' "$ROOT/plugin_only/calls"
+# Forma nua "sudo apt-get install -y" (sem env privilegiado) é regressão: proibida.
+for name in engine_ubuntu cli_oficial_sem_engine engine_plan_removes plugin_only; do
+  assert "${name}_no_bare_privileged_install" assert_absent '^sudo apt-get install -y ' "$ROOT/$name/calls"
+done
 run plugin_broken failure 'plugin|manual' COMPOSE_PLUGIN=broken
 run plugin_foreign failure 'plugin|manual' COMPOSE_PLUGIN=absent DPKG_ENGINE=foreign
 run plugin_origin failure 'plugin|manual' COMPOSE_PLUGIN=absent APT_FOREIGN=1
