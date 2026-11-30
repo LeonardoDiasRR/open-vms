@@ -50,6 +50,7 @@ const { appendEvent, pruneEvents } = require('./lib/events');
 const { eventRoutes } = require('./api/events');
 const { settingsRoutes } = require('./api/settings');
 const { usedPercent: usedPercent, decideLimit: decideLimit } = require('./lib/disk');
+const { diskNotice, applyDiskGate } = require('./lib/disk-gate');
 const { userRoutes } = require('./api/users');
 const { accessRoutes } = require('./api/access');
 const { runRetention } = require('./lib/retention');
@@ -437,22 +438,21 @@ async function startServer(cfg = {}) {
       disk.limited = decideLimit({ used_percent: disk.used_percent, limit: diskLimit(), limited: disk.limited });
       // capture the transition and its text BEFORE the first await: another remediateDisk run (config
       // reload vs timer) may flip the shared gate state while this one is suspended
-      if (disk.limited && !before) {
-        notice = `recordings interrupted: disk at ${disk.used_percent}% (limit ${diskLimit()}%)`;
-      }
+      notice = diskNotice({ measured: true, limited: disk.limited, before,
+        usedPercent: disk.used_percent, limit: diskLimit() });
     }
-    if (disk.limited) {
-      // cut the ingest first: it is the process writing to the disk. Unarming motion afterwards also stops
-      // the detector whose session was cut, so lifting the limit re-arms from a clean state (report 16).
-      for (const profile of [...ingest.workers.keys()]) stopIngest(profile);
-      await motion.disarmAll();
-    } else await rearmIngest();
-    // the event comes AFTER the cut, from the transition captured above (set only on a valid measurement):
-    // a failed write must not block it
-    if (notice) {
-      await appendEvent(store, { kind: 'disco', severity: 'warn', message: notice })
-        .catch((e) => console.error('disk event: ' + e.message));
-    }
+    // cut the ingest first: it is the process writing to the disk. Unarming motion afterwards also stops
+    // the detector whose session was cut, so lifting the limit re-arms from a clean state. The warning
+    // comes AFTER the cut (report 16); the catch keeps a failed write from blocking the remediation.
+    await applyDiskGate({
+      limited: disk.limited,
+      notice,
+      cut: () => { for (const profile of [...ingest.workers.keys()]) stopIngest(profile); },
+      unarm: () => motion.disarmAll(),
+      rearm: () => rearmIngest(),
+      warn: (message) => appendEvent(store, { kind: 'disco', severity: 'warn', message })
+        .catch((e) => console.error('disk event: ' + e.message)),
+    });
     return { ...disk };
   }
 
