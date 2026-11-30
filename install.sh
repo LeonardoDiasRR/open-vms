@@ -320,6 +320,121 @@ bootstrap_compose_plugin() {
   ' <<< "$plan" || return 1
   "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-compose-plugin
 }
+nvidia_driver() {
+  command -v nvidia-smi >/dev/null && timeout --kill-after=3s 8s nvidia-smi -L >/dev/null 2>&1 || return 1
+  if [[ -n ${OPENVMS_TEST_NVIDIA_DRIVER:-} ]]; then
+    [[ -r $OPENVMS_TEST_NVIDIA_DRIVER ]]
+  else
+    [[ -d /sys/bus/pci/drivers/nvidia || -r /proc/driver/nvidia/version ]]
+  fi
+}
+nvidia_toolkit() {
+  timeout 8s nvidia-ctk --version >/dev/null 2>&1 &&
+    timeout 8s nvidia-container-cli --version >/dev/null 2>&1
+}
+nvidia_has_runtime() {
+  local runtimes
+  # shellcheck disable=SC2016 # Template do Docker, não expansão Bash.
+  runtimes=$(docker_probe info --format '{{range $k, $v := .Runtimes}}{{$k}} {{end}}' 2>/dev/null) || return 2
+  [[ " $runtimes " == *' nvidia '* ]]
+}
+nvidia_cdi() {
+  local devices
+  devices=$(timeout 8s nvidia-ctk cdi list 2>/dev/null) || return 1
+  grep -Eq '^[[:space:]]*nvidia\.com/gpu=[[:alnum:]_.:/-]+[[:space:]]*$' <<< "$devices"
+}
+nvidia_apt() (
+  local list
+  local -a missing=()
+  local -a FS_BOOT=("${PRIV[@]}")
+  command -v curl >/dev/null || missing+=(curl)
+  [[ -r /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
+  gpg --version >/dev/null 2>&1 || missing+=(gnupg)
+  if (( ${#missing[@]} )); then
+    "${PRIV[@]}" apt-get update && "${PRIV[@]}" apt-get install -y "${missing[@]}" || return 1
+  fi
+  command -v curl >/dev/null && gpg --version >/dev/null 2>&1 &&
+    [[ -r /etc/ssl/certs/ca-certificates.crt ]] || return 1
+  list=$(mktemp) || return 1
+  trap 'rm -f -- "$list"' EXIT
+  curl -qfsSL --max-time 30 https://nvidia.github.io/libnvidia-container/gpgkey |
+    "${PRIV[@]}" gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg || return 1
+  "${FS_BOOT[@]}" chmod 0644 /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg || return 1
+  curl -qfsSL --max-time 30 https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list |
+    sed 's|^deb https://|deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://|' > "$list" || return 1
+  grep -Eq '^deb \[signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg\] https://nvidia\.github\.io/libnvidia-container/' "$list" || return 1
+  "${PRIV[@]}" install -m 0644 "$list" /etc/apt/sources.list.d/nvidia-container-toolkit.list &&
+    "${PRIV[@]}" apt-get update && "${PRIV[@]}" apt-get install -y nvidia-container-toolkit
+)
+nvidia_privilege() {
+  nvidia_error='Preparação NVIDIA exige root ou privilégio via sudo'
+  priv_prefix
+}
+prepare_nvidia() {
+  local load runtime_rc=0 restart_rc=0
+  if ! nvidia_toolkit; then
+    nvidia_privilege || return 1
+    nvidia_error='Instalação do NVIDIA Container Toolkit exige Debian/Ubuntu compatível e apt'
+    bootstrap_host || return 1
+    nvidia_error='Falha ao instalar ou validar o NVIDIA Container Toolkit'
+    say 'Preparando NVIDIA Container Toolkit do repositório oficial.'
+    nvidia_apt && nvidia_toolkit || return 1
+  fi
+  # Erro no daemon não é evidência de runtime ausente.
+  nvidia_error='Falha ao consultar os runtimes do daemon Docker durante a preparação NVIDIA'
+  nvidia_has_runtime || runtime_rc=$?
+  if (( runtime_rc == 2 )); then return 1; fi
+  if (( runtime_rc == 1 )); then
+    nvidia_privilege || return 1
+    nvidia_error='Para configurar o runtime NVIDIA é necessário o daemon Docker local administrável'
+    daemon_admin || return 1
+    say 'Configurando runtime NVIDIA e reiniciando Docker; outros contêineres podem ser afetados.'
+    nvidia_error='Falha no runtime NVIDIA ou ao revalidar o daemon após reinício'
+    "${PRIV[@]}" nvidia-ctk runtime configure --runtime=docker || return 1
+    "${PRIV[@]}" systemctl restart docker.service || restart_rc=$?
+    docker_probe info >/dev/null 2>&1 ||
+      die 'O daemon Docker não respondeu após reinício; nenhum serviço foi iniciado.'
+    (( restart_rc == 0 )) || return 1
+    # Recheck comum: uma falha transitória só da consulta formatada, com o daemon
+    # saudável, é reconsultada; a decisão (segue / ausente) vem do recheck.
+    runtime_rc=0
+    nvidia_has_runtime || runtime_rc=$?
+    if (( runtime_rc == 2 )); then
+      docker_probe info >/dev/null 2>&1 ||
+        die 'O daemon Docker não respondeu após reinício; nenhum serviço foi iniciado.'
+      runtime_rc=0
+      nvidia_has_runtime || runtime_rc=$?
+    fi
+    if (( runtime_rc == 2 )); then
+      # Persiste com daemon saudável: erro recuperável; o chamador decide o fallback.
+      nvidia_error='Falha ao consultar os runtimes do daemon Docker após reinício'
+      return 1
+    fi
+    (( runtime_rc == 0 )) || return 1
+  fi
+  if ! nvidia_cdi; then
+    nvidia_privilege || return 1
+    nvidia_error='Para reparar CDI é necessário o daemon Docker local administrável'
+    daemon_admin || return 1
+    say 'Reparando enumeração CDI NVIDIA.'
+    nvidia_error='Falha preparando ou validando dispositivos CDI NVIDIA'
+    load=$(systemctl show nvidia-cdi-refresh.service --property=LoadState --value 2>/dev/null) || return 1
+    case $load in
+      loaded)
+        if systemctl is-active --quiet nvidia-cdi-refresh.service; then
+          "${PRIV[@]}" systemctl restart nvidia-cdi-refresh.service || return 1
+        else
+          "${PRIV[@]}" systemctl start nvidia-cdi-refresh.service || return 1
+        fi ;;
+      not-found)
+        "${PRIV[@]}" mkdir -p /etc/cdi &&
+          "${PRIV[@]}" nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml || return 1 ;;
+      *) return 1 ;;
+    esac
+    nvidia_cdi && docker_probe info >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
 [ "$(uname -s)" = Linux ] || die "Somente Linux é suportado."
 (umask 077; mkdir -p -- "$log_dir") || die "Não foi possível criar o diretório de logs em $log_dir."
 log_file="$(mktemp "$log_dir/install.XXXXXXXX.log")" || die "Não foi possível criar o log em $log_dir."
@@ -553,12 +668,35 @@ if [[ -n "$existing_api" ]]; then
   esac
   [[ "$VARIANT" == auto || "$VARIANT" == "$installed_variant" ]] || die "A instalação usa $installed_variant. Planeje a troca de variante antes de recriar a API."
   selected="$installed_variant"
-elif [[ "$VARIANT" == auto ]]; then
-  if command -v nvidia-smi >/dev/null && timeout --kill-after=3s 8s nvidia-smi -L >/dev/null 2>&1; then
+elif [[ $VARIANT == auto ]]; then
+  if nvidia_driver; then
     selected=gpu
   else
     selected=cpu
-    say "GPU NVIDIA não detectada pelo driver. Usando CPU."
+    say 'GPU NVIDIA não detectada pelo driver. Usando CPU.'
+  fi
+elif [[ $VARIANT == gpu ]]; then
+  nvidia_driver || die 'Instale ou repare o driver NVIDIA antes de solicitar GPU.'
+fi
+if [[ $selected == gpu ]]; then
+  if [[ -n $existing_api ]]; then
+    nvidia_driver || die 'A stack GPU perdeu o driver NVIDIA. Repare o host; não trocarei a variante.'
+    nvidia_toolkit || die 'A stack GPU perdeu o NVIDIA Container Toolkit. Repare o host manualmente.'
+    runtime_rc=0
+    nvidia_has_runtime || runtime_rc=$?
+    if (( runtime_rc == 2 )); then die 'Falha ao consultar os runtimes do daemon Docker da stack GPU.'; fi
+    if (( runtime_rc == 1 )) || ! nvidia_cdi; then
+      die 'A stack GPU perdeu o runtime NVIDIA ou CDI. Repare o host manualmente.'
+    fi
+  elif ! prepare_nvidia; then
+    if ! docker_probe info >/dev/null 2>&1; then
+      die "$nvidia_error. O daemon Docker não está acessível; nenhum serviço foi iniciado."
+    elif [[ $VARIANT == auto ]]; then
+      selected=cpu
+      say "$nvidia_error. Usando CPU."
+    else
+      die "$nvidia_error. Corrija o host e execute novamente; nenhum serviço foi iniciado."
+    fi
   fi
 fi
 mode="$(stat -c %a "$INSTALL_DIR/.env")" || die "Não foi possível ler permissões de .env."
