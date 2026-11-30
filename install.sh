@@ -108,6 +108,68 @@ fs_for_path() {
 valid_dir() {
   [[ "$1" == /* && "$1" != *$'\n'* && "$1" != *$'\r'* ]] || die "$2 deve ser um caminho absoluto sem quebras de linha."
 }
+checkout_trusted() {
+  local canonical uid owner git_owner ancestor mode wrong gitdir probe
+  [[ -d $1 && ! -L $1 ]] || return 1
+  canonical=$(realpath -e -- "$1") || return 1
+  gitdir="$canonical/.git"
+  [[ -d $gitdir && ! -L $gitdir && -r $gitdir && -x $gitdir ]] || return 1
+  uid=$(id -u) || return 1
+  owner=$(stat -c %u -- "$canonical") || return 1
+  git_owner=$(stat -c %u -- "$gitdir") || return 1
+  for probe in HEAD config; do
+    [[ -f $gitdir/$probe && ! -L $gitdir/$probe && -r $gitdir/$probe ]] || return 1
+  done
+  for probe in refs objects; do
+    [[ -d $gitdir/$probe && ! -L $gitdir/$probe && -r $gitdir/$probe && -x $gitdir/$probe ]] || return 1
+  done
+  for probe in commondir objects/info/alternates objects/info/http-alternates; do
+    [[ ! -e $gitdir/$probe && ! -L $gitdir/$probe ]] || return 1
+  done
+  [[ ! -L $gitdir/objects/info ]] || return 1
+  GIT=(git)
+  if [[ $owner != "$uid" || $git_owner != "$uid" ]]; then
+    ancestor=$canonical
+    while :; do
+      read -r owner mode < <(stat -c '%u %a' -- "$ancestor") || return 1
+      [[ $owner == 0 || $owner == "$uid" ]] || return 1
+      [[ $mode =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 8#022) == 0 )) || return 1
+      [[ $ancestor == / ]] && break
+      ancestor=$(dirname -- "$ancestor") || return 1
+    done
+    wrong=$(find "$canonical" \( \( ! -user root ! -user "$uid" \) -o -type l -o -perm /022 \) -print -quit) || return 1
+    [[ -z $wrong ]] || return 1
+    wrong=$(find "$gitdir" \( ! -readable -o \( -type d ! -executable \) \) -print -quit) || return 1
+    [[ -z $wrong ]] || return 1
+    GIT=(git -c "safe.directory=$canonical")
+  fi
+  # Git não pode seguir includes para fora da árvore já validada. A leitura é
+  # feita pelo parser do próprio Git (com --no-includes), que também vê chaves
+  # ofuscadas por BOM, espaços e variações de caixa que um grep perderia; erro
+  # de leitura/parsing recusa o checkout. A saída vai a um arquivo: a substituição
+  # de comando descartaria os NULs e o rc do parser não chegaria ao ||.
+  local cfg_key cfg_list
+  cfg_list=$(mktemp) || return 1
+  if ! git config --file "$gitdir/config" --no-includes --name-only -z --list > "$cfg_list"; then
+    rm -f -- "$cfg_list"; return 1
+  fi
+  # shellcheck disable=SC2094  # o rm só roda no retorno antecipado; nunca relê o arquivo
+  while IFS= read -r -d '' cfg_key; do
+    case ${cfg_key,,} in include.*|includeif.*) rm -f -- "$cfg_list"; return 1 ;; esac
+  done < "$cfg_list"
+  rm -f -- "$cfg_list"
+  INSTALL_DIR=$canonical
+}
+check_checkout_origin() {
+  local origin
+  checkout_trusted "$INSTALL_DIR" ||
+    die "$INSTALL_DIR: checkout Git de propriedade não confiável ou ilegível. Recupere as permissões sem liberar confiança global."
+  origin=$("${GIT[@]}" -C "$INSTALL_DIR" remote get-url origin 2>/dev/null) || die 'Checkout existente sem remote origin.'
+  case $origin in
+    "$REPO_URL"|https://github.com/LeonardoDiasRR/open-vms|git@github.com:LeonardoDiasRR/open-vms.git) ;;
+    *) die "Checkout em $INSTALL_DIR pertence a outro repositório. Não executarei seu Compose." ;;
+  esac
+}
 [ "$(uname -s)" = Linux ] || die "Somente Linux é suportado."
 (umask 077; mkdir -p -- "$log_dir") || die "Não foi possível criar o diretório de logs em $log_dir."
 log_file="$(mktemp "$log_dir/install.XXXXXXXX.log")" || die "Não foi possível criar o log em $log_dir."
@@ -148,12 +210,8 @@ for key in COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE COMPOSE_REMOV
   [[ -z "${!key:-}" ]] || die "$key não pode ser definido no ambiente do instalador. Use apenas a configuração indicada no README."
 done
 docker_probe compose version >/dev/null 2>&1 || die "Plugin Docker Compose ausente."
-if [ -d "$INSTALL_DIR/.git" ]; then
-  origin="$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null)" || die "Checkout existente sem remote origin."
-  case "$origin" in
-    "$REPO_URL"|https://github.com/LeonardoDiasRR/open-vms|git@github.com:LeonardoDiasRR/open-vms.git) ;;
-    *) die "Checkout em $INSTALL_DIR pertence a outro repositório. Não executarei seu Compose." ;;
-  esac
+if [[ -e $INSTALL_DIR/.git || -L $INSTALL_DIR/.git ]]; then
+  check_checkout_origin
   say "Instalação existente em $INSTALL_DIR; não alterarei o código automaticamente."
 elif [ -e "$INSTALL_DIR" ]; then
   die "$INSTALL_DIR já existe e não é um checkout Git."
@@ -173,6 +231,10 @@ else
   say "Clonando o OpenVMS..."
   "${FS[@]}" mkdir -p "$(dirname "$INSTALL_DIR")"
   "${FS[@]}" git clone --branch "$BRANCH" --single-branch "$REPO_URL" "$INSTALL_DIR"
+  if [[ ${FS[0]:-} == sudo ]]; then
+    "${FS[@]}" chown -R "$(id -u):$(id -g)" "$INSTALL_DIR" || die 'Não foi possível normalizar o dono do checkout novo.'
+  fi
+  check_checkout_origin
 fi
 for file in docker-compose.yml deploy/compose.ghcr.yml deploy/compose.nvidia.yml deploy/images.env; do
   [ -r "$INSTALL_DIR/$file" ] || die "Checkout sem $file. Selecione uma referência compatível com imagens do GHCR. O instalador não atualiza checkouts existentes."
@@ -201,10 +263,10 @@ image_pattern='^ghcr\.io/leonardodiasrr/open-vms@sha256:[0-9a-f]{64}$'
    "${release[OPENVMS_IMAGE_PLATFORM]:-}" == "$docker_platform" && \
    "$cpu_image" =~ $image_pattern && "$gpu_image" =~ $image_pattern && "$cpu_image" != "$gpu_image" ]] || die "Manifesto de imagens inválido para $docker_platform."
 # Um manifesto antigo não torna um checkout novo compatível com a imagem.
-git -C "$INSTALL_DIR" diff --quiet "$source_revision" HEAD -- client server conf/config.yaml \
+"${GIT[@]}" -C "$INSTALL_DIR" diff --quiet "$source_revision" HEAD -- client server conf/config.yaml \
   docker-compose.yml deploy/mediamtx.yml deploy/nginx.conf || \
   die "A revisão do checkout é incompatível com o manifesto GHCR ou seu histórico está incompleto. Use uma referência publicada compatível."
-git -C "$INSTALL_DIR" diff --quiet HEAD -- docker-compose.yml deploy/mediamtx.yml deploy/nginx.conf || \
+"${GIT[@]}" -C "$INSTALL_DIR" diff --quiet HEAD -- docker-compose.yml deploy/mediamtx.yml deploy/nginx.conf || \
   die "Configuração Compose, Nginx ou MediaMTX alterada no checkout. Valide a migração manualmente."
 existing_stack="$(docker_probe ps -aq --filter 'name=^/ovms-(api|dist|pg|rtsp|web)$' 2>/dev/null)" || \
   die "Não foi possível identificar contêineres OpenVMS no Docker."
