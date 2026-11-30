@@ -21,8 +21,21 @@ class MotionRecording {
 
   async arm({ cameraId, profileId, detectSource, recordSource, outDir, base, sensitivity = 5 }) {
     if (this.diskLimited()) { this.log(`motion ${cameraId}: disk limit reached, not arming`); return { armed: false }; }
+    // Idempotent (report 16): rearmIngest() runs every 60 s. The same camera with the same inputs already
+    // owns its processes — stopping them would cut the RTSP session and split the recording file.
+    const current = this.cameras.get(cameraId);
+    const same = current && current.profileId === profileId && current.detectSource === detectSource
+      && current.recordSource === recordSource && current.outDir === outDir
+      && current.base === base && current.sensitivity === sensitivity;
+    const alive = current && this.detector.running(cameraId)
+      && (current.state === 'recording' || this.preroll.running(cameraId));
+    if (same && alive) return { armed: true };
+    // The continuous worker of the same profile survives a mode switch; `disarm` only stops the ingest the
+    // motion entry owns, so the first motion arming has to stop it here.
+    if (!current) this.ingest.stop(profileId);
     await this.disarm(cameraId).catch(() => {});
-    const c = { cameraId, profileId, recordSource, outDir, base, state: 'idle', stopHandle: null };
+    const c = { cameraId, profileId, detectSource, recordSource, outDir, base, sensitivity,
+      state: 'idle', stopHandle: null };
     this.cameras.set(cameraId, c);
     await this.preroll.start(cameraId, { source: recordSource }).catch((e) => this.log(`preroll ${cameraId}: ${e.message}`));
     await this.detector.start(cameraId, {
@@ -34,6 +47,7 @@ class MotionRecording {
   }
 
   async _onMotion(c) {
+    if (this.diskLimited()) return;
     if (c.state === 'recording') {
       if (c.stopHandle !== null) { this.cancel(c.stopHandle); c.stopHandle = null; }
       return;
@@ -47,6 +61,8 @@ class MotionRecording {
       this.log(`motion ${c.cameraId}: promotion failed (${e.message})`);
     }
     await this.preroll.stop(c.cameraId).catch(() => {});
+    // the promotion awaits: the disk may have closed or the camera may have been disarmed meanwhile
+    if (this.cameras.get(c.cameraId) !== c || c.state !== 'recording' || this.diskLimited()) return;
     this.ingest.start(c.profileId, { source: c.recordSource, outDir: c.outDir, maxSessions: 90 });
   }
 
