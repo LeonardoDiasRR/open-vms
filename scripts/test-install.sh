@@ -58,6 +58,19 @@ case "$1 $2" in
   'info '|'info --format'|'info -f')
     [[ ${DAEMON_DOWN:-0} == 0 ]] || exit 1
     [[ ( ${INSTALL_ENGINE:-0} == 0 && ${CLI_ONLY:-no} == no ) || -e $MOCK_STATE/docker-started ]] || exit 1
+    [[ ! -e $MOCK_STATE/dead ]] || exit 1
+    if [[ -e $MOCK_STATE/dead-once ]]; then rm -f "$MOCK_STATE/dead-once"; exit 1; fi
+    if [[ ${3:-} == *'.Runtimes'* ]]; then
+      count_file="$MOCK_STATE/runtime-query-count"
+      count=$(( $(cat "$count_file" 2>/dev/null || echo 0) + 1 ))
+      printf '%s' "$count" > "$count_file"
+      case ${RUNTIME_QUERY_FAIL:-0} in
+        1) exit 1 ;;
+        second) (( count == 2 )) && exit 1 ;;
+      esac
+      if [[ ${RUNTIME_NVIDIA:-present} == present || -e $MOCK_STATE/runtime ]]; then echo 'runc nvidia'; else echo runc; fi
+      exit 0
+    fi
     printf '%s\n' "${DOCKER_PLATFORM:-linux/x86_64}"
     exit 0 ;;
 esac
@@ -265,6 +278,11 @@ case "$1 ${*: -1}" in
     touch "$MOCK_STATE/docker-repo"; exit 0 ;;
   'mkdir /etc/apt/keyrings') printf 'mkdir %s\n' "$*" >> "$MOCK_CALLS"; exit 0 ;;
   'chmod /etc/apt/keyrings/docker.gpg') printf '%s\n' "$*" >> "$MOCK_CALLS"; exit 0 ;;
+  'mkdir /etc/cdi') printf 'mkdir %s\n' "$*" >> "$MOCK_CALLS"; exit 0 ;;
+  'chmod /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg') printf '%s\n' "$*" >> "$MOCK_CALLS"; exit 0 ;;
+  'install /etc/apt/sources.list.d/nvidia-container-toolkit.list')
+    grep -Fq 'signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg' "${@: -2:1}" || exit 96
+    printf 'nvidia-repo\n' >> "$MOCK_CALLS"; exit 0 ;;
 esac
 exec "$@"
 MOCK
@@ -307,6 +325,9 @@ case "${url:-}" in
   http://127.0.0.1:7102/assets/index-fixture.js)
     printf 'asset\n' >> "$MOCK_CALLS"
     if [[ "${JS_SPA_FALLBACK:-0}" == 1 ]]; then cat "$ROOT/index.html" > "$out"; else cat "$ROOT/index.js" > "$out"; fi ;;
+  https://nvidia.github.io/libnvidia-container/gpgkey) echo key ;;
+  https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list)
+    echo 'deb https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /' ;;
   *) printf 'unexpected curl %s\n' "${url:-}" >> "$MOCK_CALLS"; exit 96 ;;
 esac
 MOCK
@@ -324,6 +345,10 @@ case "$*" in
     touch "$MOCK_STATE/docker-ce" "$MOCK_STATE/compose"
     ln -sf -- "$ROOT/bin/docker" "$MOCK_STATE/bin/docker" ;;
   'install -y --no-remove docker-compose-plugin') touch "$MOCK_STATE/compose" ;;
+  'install -y gnupg') touch "$MOCK_STATE/gpg" ;;
+  'install -y nvidia-container-toolkit')
+    [[ ${NVIDIA_APT_FAIL:-0} == 0 ]] || exit 100
+    touch "$MOCK_STATE/toolkit" ;;
   *) exit 96 ;;
 esac
 MOCK
@@ -388,12 +413,27 @@ case "$*" in
     if [[ ${DPKG_ENGINE:-known} == absent && ! -e $MOCK_STATE/docker-ce ]]; then echo not-found; else echo loaded; fi ;;
   'enable --now docker.service') touch "$MOCK_STATE/docker-started" ;;
   'is-active --quiet docker.service') [[ ${DAEMON_DOWN:-0} == 0 ]] ;;
+  'restart docker.service')
+    [[ -e $MOCK_STATE/runtime-configured ]] || exit 96
+    touch "$MOCK_STATE/runtime"
+    case ${DIES_ON_RESTART:-0} in
+      1) touch "$MOCK_STATE/dead" ;;
+      2) touch "$MOCK_STATE/dead-once" ;;
+    esac ;;
+  'show nvidia-cdi-refresh.service --property=LoadState --value')
+    if [[ ${CDI_SERVICE:-none} == none ]]; then echo not-found; else echo loaded; fi ;;
+  'is-active --quiet nvidia-cdi-refresh.service') [[ ${CDI_SERVICE:-none} == active ]] ;;
+  'start nvidia-cdi-refresh.service'|'restart nvidia-cdi-refresh.service') touch "$MOCK_STATE/cdi" ;;
   # Fail-fechado: toda forma não modelada (ex.: flags antes do subcomando) é falha do caso.
   *) printf 'unexpected systemctl %s\n' "$*" >> "$MOCK_CALLS"; exit 96 ;;
 esac
 MOCK
 cat > "$ROOT/bin/gpg" <<'MOCK'
 #!/usr/bin/env bash
+if [[ ${1:-} == --version ]]; then
+  [[ ${GPG:-present} == present || -e $MOCK_STATE/gpg ]]
+  exit
+fi
 cat >/dev/null
 printf 'gpg %s\n' "$*" >> "$MOCK_CALLS"
 MOCK
@@ -401,6 +441,32 @@ printf 'ID=ubuntu\nVERSION_CODENAME=jammy\n' > "$ROOT/ubuntu"
 printf 'ID=alpine\nVERSION_CODENAME=edge\n' > "$ROOT/alpine"
 printf 'ID=debian\nVERSION_CODENAME=bookworm\n' > "$ROOT/debian"
 printf 'ID=ubuntu\nVERSION_CODENAME=unsupported\n' > "$ROOT/unsupported"
+cat > "$ROOT/bin/nvidia-ctk" <<'MOCK'
+#!/usr/bin/env bash
+printf 'nvidia-ctk %s\n' "$*" >> "$MOCK_CALLS"
+if [[ ${TOOLKIT:-present} == absent && ! -e $MOCK_STATE/toolkit ]]; then exit 127; fi
+case "$*" in
+  --version) echo 'nvidia-ctk 1.18.0' ;;
+  'runtime configure --runtime=docker') touch "$MOCK_STATE/runtime-configured" ;;
+  'cdi list')
+    if [[ -e $MOCK_STATE/cdi ]]; then echo 'nvidia.com/gpu=0'; exit 0; fi
+    case ${CDI_STATE:-good} in
+      good) echo 'nvidia.com/gpu=0' ;;
+      header) echo 'Dispositivos disponíveis:' ;;
+      foreign) echo 'example.com/gpu=0' ;;
+    esac ;;
+  'cdi generate --output=/etc/cdi/nvidia.yaml')
+    [[ ${CDI_REPAIR_FAIL:-0} == 0 ]] || exit 1
+    touch "$MOCK_STATE/cdi" ;;
+  *) exit 96 ;;
+esac
+MOCK
+cat > "$ROOT/bin/nvidia-container-cli" <<'MOCK'
+#!/usr/bin/env bash
+printf 'nvidia-container-cli %s\n' "$*" >> "$MOCK_CALLS"
+[[ $* == --version && ( ${TOOLKIT:-present} == present || -e $MOCK_STATE/toolkit ) ]] || exit 127
+echo 'nvidia-container-cli 1.18.0'
+MOCK
 chmod +x "$ROOT/bin/"*
 export ROOT SOURCE_DIR CPU_IMAGE GPU_IMAGE IMAGE_SOURCE IMAGE_PREVIEW
 
@@ -444,6 +510,11 @@ run() {
     for setting in "$@"; do
       if [[ $setting == SOCKET_EVIDENCE=1 ]]; then touch "$OPENVMS_TEST_DOCKER_SOCKET"; fi
     done
+    export OPENVMS_TEST_NVIDIA_DRIVER="$MOCK_STATE/driver"
+    for setting in "$@"; do
+      if [[ $setting == NVIDIA_PRESENT=1 ]]; then touch "$OPENVMS_TEST_NVIDIA_DRIVER"; fi
+      if [[ $setting == DRIVER_KERNEL_MISSING=1 ]]; then rm -f "$OPENVMS_TEST_NVIDIA_DRIVER"; fi
+    done
     for setting in "$@"; do
       [[ $setting == INSTALL_ENGINE=1 || $setting == CLI_ONLY=* || $setting == CLI_SHADOW=1 || $setting == NO_SUDO=1 ]] || continue
       # PATH sem o comando omitido inclusive quando o runner o tem instalado.
@@ -484,8 +555,8 @@ run cpu_without_probe success 'Instalação validada' OPENVMS_VARIANT=cpu NVIDIA
 assert cpu_skips_gpu calls_are cpu_without_probe '^(nvidia-smi|probe |pull |up )' $'pull cpu\nup cpu'
 run auto_gpu success 'Instalação validada' NVIDIA_PRESENT=1
 assert auto_gpu_order calls_are auto_gpu '^(nvidia-smi|pull |probe |up )' $'nvidia-smi\npull gpu api\nprobe gpu\npull gpu\nup gpu'
-run explicit_gpu success 'Instalação validada' OPENVMS_VARIANT=gpu
-assert explicit_gpu_skips_host_probe calls_are explicit_gpu '^(nvidia-smi|pull |probe |up )' $'pull gpu api\nprobe gpu\npull gpu\nup gpu'
+run explicit_gpu success 'Instalação validada' OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1
+assert explicit_gpu_checks_driver calls_are explicit_gpu '^(nvidia-smi|pull |probe |up )' $'nvidia-smi\npull gpu api\nprobe gpu\npull gpu\nup gpu'
 capability_error='NVENC|NVIDIA Container Toolkit|driver NVIDIA'
 cdi_error='docker: failed to discover GPU vendor from CDI: no known GPU vendor found'
 run auto_cdi success 'Instalação validada' NVIDIA_PRESENT=1 PROBE_EXIT=125 PROBE_ERROR="$cdi_error"
@@ -498,7 +569,7 @@ assert fallback_has_diagnostic grep -Eiq 'sonda|NVENC|GPU.*CPU' "$ROOT/auto_fall
 run auto_missing_toolkit success 'Instalação validada' NVIDIA_PRESENT=1 PROBE_EXIT=125 \
   PROBE_ERROR='could not select device driver "" with capabilities: [[gpu]]'
 assert missing_toolkit_uses_cpu calls_are auto_missing_toolkit '^(pull |probe |up )' $'pull gpu api\nprobe gpu\npull cpu\nup cpu'
-run gpu_unavailable failure "$capability_error" OPENVMS_VARIANT=gpu PROBE_EXIT=1 PROBE_ERROR='No NVENC capable devices found'
+run gpu_unavailable failure "$capability_error" OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 PROBE_EXIT=1 PROBE_ERROR='No NVENC capable devices found'
 assert explicit_gpu_never_falls_back calls_are gpu_unavailable '^(pull |probe |up )' $'pull gpu api\nprobe gpu'
 run gpu_daemon_error failure 'daemon|infraestrutura|125' NVIDIA_PRESENT=1 PROBE_EXIT=125 \
   PROBE_ERROR='Error response from daemon: open /var/lib/docker/overlay2: input/output error'
@@ -564,6 +635,43 @@ assert plugin_upgrade_mutation_sequence calls_are plugin_upgrade \
   '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' \
   $'apt-get install --dry-run docker-compose-plugin'
 assert running_no_policy assert_absent '^apt-cache ' "$ROOT/running_untouched/calls"
+run driver_absent_auto success 'driver.*CPU' TOOLKIT=absent
+run driver_absent_cpu success 'Instalação validada' OPENVMS_VARIANT=cpu TOOLKIT=absent
+run driver_absent_gpu failure 'driver NVIDIA' OPENVMS_VARIANT=gpu TOOLKIT=absent
+run driver_smi_only failure 'driver NVIDIA' OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 DRIVER_KERNEL_MISSING=1
+assert explicit_cpu_no_nvidia assert_absent '^nvidia-' "$ROOT/driver_absent_cpu/calls"
+run toolkit_install success 'Instalação validada' NVIDIA_PRESENT=1 TOOLKIT=absent GPG=absent
+assert correct_packages calls_are toolkit_install '^apt-get install' $'apt-get install -y gnupg\napt-get install -y nvidia-container-toolkit'
+assert nvidia_keyring_readable grep -Fxq 'chmod 0644 /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg' "$ROOT/toolkit_install/calls"
+assert runtime_already_present assert_absent '^systemctl restart docker' "$ROOT/toolkit_install/calls"
+run toolkit_partial success 'Instalação validada' NVIDIA_PRESENT=1 TOOLKIT=partial
+assert toolkit_partial_install grep -Fxq 'apt-get install -y nvidia-container-toolkit' "$ROOT/toolkit_partial/calls"
+run runtime_restore success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent
+assert runtime_restarted grep -Fxq 'systemctl restart docker.service' "$ROOT/runtime_restore/calls"
+run runtime_recheck_transient success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent RUNTIME_QUERY_FAIL=second
+assert transient_recheck_single_restart calls_are runtime_recheck_transient '^systemctl restart docker' $'systemctl restart docker.service'
+assert transient_recheck_continues_gpu calls_are runtime_recheck_transient '^(pull |up )' $'pull gpu api\npull gpu\nup gpu'
+run cdi_generate success 'Instalação validada' NVIDIA_PRESENT=1 CDI_STATE=header
+assert generated_cdi grep -Fxq 'nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml' "$ROOT/cdi_generate/calls"
+run cdi_start success 'Instalação validada' NVIDIA_PRESENT=1 CDI_STATE=foreign CDI_SERVICE=stopped
+assert service_started grep -Fxq 'systemctl start nvidia-cdi-refresh.service' "$ROOT/cdi_start/calls"
+run cdi_unrepairable failure 'CDI' OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 CDI_STATE=foreign CDI_REPAIR_FAIL=1
+run new_gpu_sudo_denied failure 'sudo|privilégio' OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 TOOLKIT=absent NO_SUDO=1
+run new_auto_sudo_denied success 'privilégio.*CPU' NVIDIA_PRESENT=1 TOOLKIT=absent NO_SUDO=1
+run new_auto_package_fail success 'Usando CPU' NVIDIA_PRESENT=1 TOOLKIT=absent NVIDIA_APT_FAIL=1
+run new_auto_daemon_dead failure 'daemon' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent DIES_ON_RESTART=1
+run new_auto_daemon_recovers failure 'daemon.*reinício' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent DIES_ON_RESTART=2
+run new_auto_cdi_unrepairable success 'CDI.*CPU' NVIDIA_PRESENT=1 CDI_STATE=foreign CDI_REPAIR_FAIL=1
+run new_runtime_query_failed success 'consultar.*runtime.*CPU' NVIDIA_PRESENT=1 RUNTIME_QUERY_FAIL=1
+assert query_failed_no_configure assert_absent '^nvidia-ctk runtime configure' "$ROOT/new_runtime_query_failed/calls"
+for name in driver_absent_auto driver_absent_cpu driver_absent_gpu driver_smi_only new_gpu_sudo_denied new_auto_sudo_denied; do
+  assert "${name}_no_nvidia_mutation" assert_absent '^(apt-get |nvidia-repo|nvidia-ctk (runtime|cdi generate)|systemctl (restart|start))' "$ROOT/$name/calls"
+done
+for name in new_auto_sudo_denied new_auto_package_fail new_auto_cdi_unrepairable new_runtime_query_failed; do
+  assert "${name}_cpu" calls_are "$name" '^(pull |probe |up )' $'pull cpu\nup cpu'
+done
+assert dead_no_fallback assert_absent '^(pull |up )' "$ROOT/new_auto_daemon_dead/calls"
+assert transient_death_no_fallback assert_absent '^(pull |up )' "$ROOT/new_auto_daemon_recovers/calls"
 run incompatible_compose failure 'Compose' CONFIG_FAIL=1
 assert incompatible_compose_no_pull_or_up calls_are incompatible_compose '^(pull |up )' ''
 run unsupported_compose_file failure 'COMPOSE_FILE' COMPOSE_FILE=custom.yml
@@ -662,6 +770,7 @@ if [[ -f "$app/.env" ]]; then
   chmod 644 "$app/.env"
   run preserved_env success 'Instalação validada' OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive" NVIDIA_PRESENT=1
   assert existing_cpu_not_switched calls_are preserved_env '^(nvidia-smi|pull |probe |up )' $'pull cpu\nup cpu'
+  assert existing_cpu_no_nvidia assert_absent '^(nvidia-|apt-get )' "$ROOT/preserved_env/calls"
   assert existing_pulls_only_immutable_refs grep -Fxq app-images-only "$ROOT/preserved_env/calls"
   run missing_api failure 'API deste projeto não foi encontrada' OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive" MISSING_SERVICE=api
   assert missing_api_no_up calls_are missing_api '^(pull |up )' ''
@@ -690,6 +799,11 @@ assert active_gpu_never_falls_back calls_are active_gpu_unavailable '^(pull |pro
 run active_cdi failure "$capability_error" OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive" \
   NVIDIA_PRESENT=1 PROBE_EXIT=125 PROBE_ERROR="$cdi_error"
 assert active_cdi_order calls_are active_cdi '^(pull |probe |up )' $'pull gpu api\nprobe gpu'
+run active_no_driver failure 'driver NVIDIA' OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive"
+run active_no_toolkit failure 'Toolkit' OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive" NVIDIA_PRESENT=1 TOOLKIT=absent
+for name in active_no_driver active_no_toolkit; do
+  assert "${name}_no_mutation" assert_absent '^(apt-get |nvidia-repo|nvidia-ctk (runtime|cdi generate)|systemctl (restart|start)|pull |up )' "$ROOT/$name/calls"
+done
 printf '%s\n' 'openvms-api:local' > "$app/.mock-active-image"
 run active_local_build failure 'migra|build local|imagem local' OPENVMS_INSTALL_DIR="$app" OPENVMS_MEDIA_DIR="$app/archive"
 assert local_build_never_replaced calls_are active_local_build '^(pull |up )' ''
