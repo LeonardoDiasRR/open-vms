@@ -2,6 +2,8 @@
 # Não exponha credenciais se o operador executar bash -x.
 set +x
 set -Eeuo pipefail
+# O apt do instalador nunca abre prompt interativo (o humano interage via sudo//dev/tty).
+export DEBIAN_FRONTEND=noninteractive
 REPO_URL="https://github.com/LeonardoDiasRR/open-vms.git"
 INSTALL_DIR="${OPENVMS_INSTALL_DIR:-/opt/openvms}"
 MEDIA_DIR="${OPENVMS_MEDIA_DIR:-$INSTALL_DIR/archive}"
@@ -252,7 +254,7 @@ docker_cli_official_ce() {
   official_policy "$policy" Installed "https://download.docker.com/linux/$docker_family"
 }
 bootstrap_engine() (
-  local policy url tmp_list
+  local policy url tmp_list pkg plan
   local -a FS_BOOT=("${PRIV[@]}")
   url="https://download.docker.com/linux/$docker_family"
   if command -v curl >/dev/null; then
@@ -280,7 +282,16 @@ bootstrap_engine() (
     policy=$(LC_ALL=C apt-cache policy docker-ce) || return 1
     official_policy "$policy" Candidate "$url" || return 1
   fi
-  "${PRIV[@]}" apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
+  # A política do docker-ce não prova os outros quatro: cada candidato selecionado
+  # precisa vir do mesmo repositório oficial antes de qualquer instalação.
+  for pkg in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin; do
+    policy=$(LC_ALL=C apt-cache policy "$pkg") || return 1
+    official_policy "$policy" Candidate "$url" || return 1
+  done
+  # O plano não pode remover pacotes do host (ex.: containerd/runc de distro em nós Kubernetes).
+  plan=$(LC_ALL=C "${PRIV[@]}" apt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin) || return 1
+  if grep -Eq '^(Remv|Purg)' <<< "$plan"; then return 1; fi
+  "${PRIV[@]}" apt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin &&
     "${PRIV[@]}" systemctl enable --now docker.service
 )
 daemon_admin() {

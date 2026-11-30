@@ -341,7 +341,10 @@ case "$*" in
     printf 'Inst docker-compose-plugin (2.39.4 Docker:jammy [amd64])\n'
     if [[ ${APT_PLUGIN_UPGRADES_ENGINE:-0} == 1 ]]; then printf 'Inst docker-ce [28] (29 Docker:jammy [amd64])\n'; fi ;;
   'install -y ca-certificates curl gnupg') ;;
-  'install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin')
+  'install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin')
+    printf 'Inst docker-ce (29 Docker:jammy [amd64])\n'
+    if [[ ${APT_ENGINE_PLAN_REMOVES:-0} == 1 ]]; then printf 'Remv containerd [1.6.1-0ubuntu1] []\n'; fi ;;
+  'install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin')
     touch "$MOCK_STATE/docker-ce" "$MOCK_STATE/compose"
     ln -sf -- "$ROOT/bin/docker" "$MOCK_STATE/bin/docker" ;;
   'install -y --no-remove docker-compose-plugin') touch "$MOCK_STATE/compose" ;;
@@ -375,7 +378,7 @@ cat > "$ROOT/bin/apt-cache" <<'MOCK'
 printf 'apt-cache %s\n' "$*" >> "$MOCK_CALLS"
 # Apenas as consultas esperadas; qualquer outra invocação falha como nos mocks docker/curl.
 case "$*" in
-  'policy docker-ce'|'policy docker-ce-cli'|'policy docker-compose-plugin') ;;
+  'policy docker-ce'|'policy docker-ce-cli'|'policy containerd.io'|'policy docker-buildx-plugin'|'policy docker-compose-plugin') ;;
   *) printf 'unexpected apt-cache %s\n' "$*" >> "$MOCK_CALLS"; exit 96 ;;
 esac
 if [[ ${DPKG_ENGINE:-known} == absent && ! -e $MOCK_STATE/docker-repo &&
@@ -389,6 +392,7 @@ else
     suite=bookworm
   fi
   if [[ ${APT_FOREIGN:-0} == 1 ]]; then origin=https://example.invalid/deb; fi
+  if [[ -n ${APT_FOREIGN_PKG:-} && $2 == "${APT_FOREIGN_PKG:-}" ]]; then origin=https://example.invalid/deb; fi
   version=2.39.4
   installed='(none)'
   if [[ $2 != docker-compose-plugin ]]; then
@@ -509,6 +513,7 @@ run() {
     mkdir -p "$MOCK_STATE/bin"
     for setting in "$@"; do
       if [[ $setting == SOCKET_EVIDENCE=1 ]]; then touch "$OPENVMS_TEST_DOCKER_SOCKET"; fi
+      if [[ $setting == REPO_PRESENT=1 ]]; then touch "$MOCK_STATE/docker-repo"; fi
     done
     export OPENVMS_TEST_NVIDIA_DRIVER="$MOCK_STATE/driver"
     for setting in "$@"; do
@@ -593,7 +598,7 @@ assert docker_keyring_readable calls_are engine_ubuntu \
   $'chmod 0644 /etc/apt/keyrings/docker.gpg\nsystemctl enable --now docker.service'
 assert never_debian assert_absent '/linux/debian' "$ROOT/engine_ubuntu/calls"
 assert engine_mutations calls_are engine_ubuntu '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
-  $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
+  $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\napt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
 run engine_distro failure 'Debian|Ubuntu' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
 run engine_unsupported_codename failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/unsupported"
 assert unsupported_release_checked grep -Fxq 'curl https://download.docker.com/linux/ubuntu/dists/unsupported/Release' "$ROOT/engine_unsupported_codename/calls"
@@ -607,7 +612,17 @@ run cli_missing_engine_installed failure '[Rr]epar' INSTALL_ENGINE=1 DPKG_ENGINE
 run cli_missing_socket_exists failure '[Rr]epar' INSTALL_ENGINE=1 DPKG_ENGINE=absent SOCKET_EVIDENCE=1
 run cli_oficial_sem_engine success 'Instalação validada' CLI_ONLY=official DPKG_ENGINE=absent
 assert official_cli_bootstrap calls_are cli_oficial_sem_engine '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
-  $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
+  $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\napt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
+# Cada candidato do conjunto precisa ser oficial: um containerd.io de terceiro
+# (origem estranha ao download.docker.com) aborta antes de qualquer mutação do apt.
+run engine_foreign_candidate failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent REPO_PRESENT=1 APT_FOREIGN_PKG=containerd.io
+assert engine_foreign_candidate_no_mutation \
+  assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/engine_foreign_candidate/calls"
+# O plano do apt não pode remover pacotes do host (ex.: containerd de distro em nós Kubernetes);
+# o dry-run roda e a instalação real é recusada (sequência exata: sem "install -y").
+run engine_plan_removes failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent APT_ENGINE_PLAN_REMOVES=1
+assert engine_plan_removes_abort calls_are engine_plan_removes '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
+  $'apt-get update\napt-get install -y ca-certificates curl gnupg\napt-get update\napt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin'
 run cli_desconhecida_sem_engine failure 'CLI Docker.*origem.*manualmente' CLI_ONLY=foreign DPKG_ENGINE=absent
 assert foreign_cli_no_bootstrap assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/cli_desconhecida_sem_engine/calls"
 # Pacote oficial instalado, mas o "docker" no PATH é de terceiro (divergência PATH×dpkg).
