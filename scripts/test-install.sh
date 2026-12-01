@@ -496,7 +496,11 @@ case "$*" in
     printf 'Inst docker-compose-plugin (2.39.4 Docker:jammy [amd64])\n'
     if [[ ${APT_PLUGIN_UPGRADES_ENGINE:-0} == 1 ]]; then printf 'Inst docker-ce [28] (29 Docker:jammy [amd64])\n'; fi ;;
   'install -y ca-certificates curl gnupg') ;;
-  'install -y ca-certificates curl') ln -sf -- "$ROOT/bin/curl" "$MOCK_STATE/bin/curl" ;;
+  'install -y ca-certificates curl')
+    # curl é materializado também na falha injetada: o contrato sob teste é o
+    # retorno da helper; o restante do fluxo (fallback CPU) segue operacional.
+    ln -sf -- "$ROOT/bin/curl" "$MOCK_STATE/bin/curl"
+    [[ ${APT_HTTP_TOOLS_FAIL:-0} == 0 ]] || exit 100 ;;
   'install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin')
     printf 'Inst docker-ce (29 Docker:jammy [amd64])\n'
     if [[ ${APT_ENGINE_PLAN_REMOVES:-0} == 1 ]]; then printf 'Remv containerd [1.6.1-0ubuntu1] []\n'; fi ;;
@@ -997,10 +1001,26 @@ run new_auto_daemon_recovers failure 'daemon.*reinício' NVIDIA_PRESENT=1 RUNTIM
 run new_auto_cdi_unrepairable success 'CDI.*CPU' NVIDIA_PRESENT=1 CDI_STATE=foreign CDI_REPAIR_FAIL=1
 run new_runtime_query_failed success 'consultar.*runtime.*CPU' NVIDIA_PRESENT=1 RUNTIME_QUERY_FAIL=1
 assert query_failed_no_configure assert_absent '^nvidia-ctk runtime configure' "$ROOT/new_runtime_query_failed/calls"
+# Helper de curl/CA falhando ANTES de mutar: contrato no call site do runtime.
+run new_auto_http_tools_fail success 'Usando CPU' NVIDIA_PRESENT=1 NO_CURL=1 RUNTIME_NVIDIA=absent APT_HTTP_TOOLS_FAIL=1
+assert new_auto_http_tools_fail_no_runtime_mutation \
+  assert_absent '^(nvidia-ctk runtime configure|systemctl (restart|start) docker\.service)' "$ROOT/new_auto_http_tools_fail/calls"
+run new_gpu_http_tools_fail failure 'garantir curl e certificados para configurar o runtime NVIDIA' \
+  OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 NO_CURL=1 RUNTIME_NVIDIA=absent APT_HTTP_TOOLS_FAIL=1
+assert new_gpu_http_tools_fail_no_runtime_mutation \
+  assert_absent '^(nvidia-ctk runtime configure|systemctl (restart|start) docker\.service)' "$ROOT/new_gpu_http_tools_fail/calls"
+# Mesmo contrato no call site do CDI (toolkit/runtime presentes).
+run new_auto_cdi_http_tools_fail success 'CDI.*CPU' NVIDIA_PRESENT=1 NO_CURL=1 CDI_STATE=header APT_HTTP_TOOLS_FAIL=1
+assert new_auto_cdi_http_tools_fail_no_cdi_mutation \
+  assert_absent '^(mkdir /etc/cdi|nvidia-ctk cdi generate|systemctl (start|restart) nvidia-cdi-refresh\.service)' "$ROOT/new_auto_cdi_http_tools_fail/calls"
+run new_gpu_cdi_http_tools_fail failure 'reparar o CDI NVIDIA' \
+  OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 NO_CURL=1 CDI_STATE=header APT_HTTP_TOOLS_FAIL=1
+assert new_gpu_cdi_http_tools_fail_no_cdi_mutation \
+  assert_absent '^(mkdir /etc/cdi|nvidia-ctk cdi generate|systemctl (start|restart) nvidia-cdi-refresh\.service)' "$ROOT/new_gpu_cdi_http_tools_fail/calls"
 for name in driver_absent_auto driver_absent_cpu driver_absent_gpu driver_smi_only new_gpu_sudo_denied new_auto_sudo_denied; do
   assert "${name}_no_nvidia_mutation" assert_absent '^(apt-get |nvidia-repo|nvidia-ctk (runtime|cdi generate)|systemctl (restart|start))' "$ROOT/$name/calls"
 done
-for name in new_auto_sudo_denied new_auto_package_fail new_auto_cdi_unrepairable new_runtime_query_failed; do
+for name in new_auto_sudo_denied new_auto_package_fail new_auto_cdi_unrepairable new_runtime_query_failed new_auto_http_tools_fail new_auto_cdi_http_tools_fail; do
   assert "${name}_cpu" calls_are "$name" '^(pull |probe |up )' $'pull cpu\nup cpu'
 done
 # Forma nua "sudo apt-get install -y" (sem env privilegiado) também é regressão
