@@ -508,7 +508,7 @@ case "$*" in
   'install -y nvidia-container-toolkit')
     [[ ${NVIDIA_APT_FAIL:-0} == 0 ]] || exit 100
     touch "$MOCK_STATE/toolkit" ;;
-  *) exit 96 ;;
+  *) printf 'unexpected apt-get %s\n' "$*" >> "$MOCK_CALLS"; exit 96 ;;
 esac
 MOCK
 cat > "$ROOT/bin/dpkg" <<'MOCK'
@@ -702,9 +702,28 @@ run() {
       fi
       export PATH="$MOCK_STATE/bin"
     done
+    engine_path=0
     for setting in "$@"; do
-      # PATH é MOCK_STATE/bin (o caso usa INSTALL_ENGINE=1): remove o curl simulado.
-      if [[ $setting == NO_CURL=1 ]]; then rm -f -- "$MOCK_STATE/bin/curl"; fi
+      case $setting in
+        INSTALL_ENGINE=1|CLI_ONLY=*|CLI_SHADOW=1|NO_SUDO=1) engine_path=1 ;;
+      esac
+    done
+    for setting in "$@"; do
+      [[ $setting == NO_CURL=1 ]] || continue
+      if (( engine_path )); then
+        # PATH já é MOCK_STATE/bin (regras acima): só remove o curl simulado.
+        rm -f -- "$MOCK_STATE/bin/curl"
+      else
+        # PATH sem curl para casos comuns: reconstrói sem o mock, mantendo docker.
+        for directory in "$ROOT/bin" /usr/bin /bin; do
+          for executable in "$directory/"*; do
+            [[ -x $executable && ! -d $executable ]] || continue
+            if [[ ${executable##*/} == curl ]]; then continue; fi
+            ln -s -- "$executable" "$MOCK_STATE/bin/${executable##*/}" 2>/dev/null || true
+          done
+        done
+        export PATH="$MOCK_STATE/bin"
+      fi
     done
     env "$@" setsid -w bash "$SOURCE_DIR/install.sh" </dev/null
   ) > "$ROOT/$name.log" 2>&1 || rc=$?
@@ -846,6 +865,12 @@ assert repo_present_prereq_privileged_env grep -Fxq \
   'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl' "$ROOT/engine_repo_present_no_curl/calls"
 assert repo_present_mutations calls_are engine_repo_present_no_curl '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
   $'apt-get update\napt-get install -y ca-certificates curl\napt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\napt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
+# Candidato estrangeiro sem curl: a validação dos cinco candidatos é read-only e
+# rejeita antes de qualquer instalação (o pré-requisito só vem depois dela).
+run engine_repo_present_foreign_no_curl failure 'Docker CE|distribuição' \
+  INSTALL_ENGINE=1 DPKG_ENGINE=absent REPO_PRESENT=1 NO_CURL=1 APT_FOREIGN_PKG=containerd.io
+assert repo_present_foreign_no_curl_no_mutation \
+  assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get|systemctl (enable|disable|restart|start|stop|mask|unmask))' "$ROOT/engine_repo_present_foreign_no_curl/calls"
 run engine_distro failure 'Debian|Ubuntu' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
 run engine_unsupported_codename failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/unsupported"
 assert unsupported_release_checked grep -Fxq 'curl https://download.docker.com/linux/ubuntu/dists/unsupported/Release' "$ROOT/engine_unsupported_codename/calls"
@@ -884,8 +909,16 @@ assert plugin_only_mutations calls_are plugin_only \
   $'apt-get install --dry-run docker-compose-plugin\napt-get install -y --no-remove docker-compose-plugin'
 assert compose_install_privileged_env grep -Fxq \
   'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-compose-plugin' "$ROOT/plugin_only/calls"
+# Sem curl no caminho isolado do plugin: os pré-requisitos entram após o plano
+# read-only e antes da instalação real (o caso saudável plugin_only não muda).
+run plugin_only_no_curl success 'Instalação validada' COMPOSE_PLUGIN=absent NO_CURL=1
+assert plugin_only_no_curl_mutations calls_are plugin_only_no_curl \
+  '^(repo |gpg |(mkdir|chmod) .*keyring|apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
+  $'apt-get install --dry-run docker-compose-plugin\napt-get update\napt-get install -y ca-certificates curl\napt-get install -y --no-remove docker-compose-plugin'
+assert plugin_no_curl_prereq_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl' "$ROOT/plugin_only_no_curl/calls"
 # Forma nua "sudo apt-get install -y" (sem env privilegiado) é regressão: proibida.
-for name in engine_ubuntu cli_oficial_sem_engine engine_plan_removes plugin_only engine_repo_present_no_curl; do
+for name in engine_ubuntu cli_oficial_sem_engine engine_plan_removes plugin_only engine_repo_present_no_curl plugin_only_no_curl; do
   assert "${name}_no_bare_privileged_install" assert_absent '^sudo apt-get install -y ' "$ROOT/$name/calls"
 done
 run plugin_broken failure 'plugin|manual' COMPOSE_PLUGIN=broken
@@ -927,6 +960,19 @@ assert toolkit_partial_privileged_env grep -Fxq \
   'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-container-toolkit' "$ROOT/toolkit_partial/calls"
 run runtime_restore success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent
 assert runtime_restarted grep -Fxq 'systemctl restart docker.service' "$ROOT/runtime_restore/calls"
+# Toolkit presente sem curl: instala os pré-requisitos (env-prefixed) antes de
+# configurar o runtime (mutação privilegiada), em vez de morrer depois no curl.
+run runtime_restore_no_curl success 'Instalação validada' NVIDIA_PRESENT=1 NO_CURL=1 RUNTIME_NVIDIA=absent
+assert runtime_restore_no_curl_prereq_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl' "$ROOT/runtime_restore_no_curl/calls"
+runtime_restore_no_curl_order() {
+  local calls="$ROOT/runtime_restore_no_curl/calls" prereq configure
+  prereq=$(grep -n '^sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl$' "$calls" | head -n 1 | cut -d: -f1)
+  configure=$(grep -n '^nvidia-ctk runtime configure --runtime=docker$' "$calls" | head -n 1 | cut -d: -f1)
+  [[ -n $prereq && -n $configure && $prereq -lt $configure ]]
+}
+assert runtime_restore_no_curl_prereq_before_mutation runtime_restore_no_curl_order
+assert runtime_restore_no_curl_restarted grep -Fxq 'systemctl restart docker.service' "$ROOT/runtime_restore_no_curl/calls"
 run runtime_recheck_transient success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent RUNTIME_QUERY_FAIL=second
 transient_recheck_evidence() {
   local calls="$ROOT/runtime_recheck_transient/calls" restarts queries restart_line
@@ -959,7 +1005,7 @@ for name in new_auto_sudo_denied new_auto_package_fail new_auto_cdi_unrepairable
 done
 # Forma nua "sudo apt-get install -y" (sem env privilegiado) também é regressão
 # nas instalações NVIDIA que executam dpkg.
-for name in toolkit_install toolkit_partial new_auto_package_fail; do
+for name in toolkit_install toolkit_partial new_auto_package_fail runtime_restore_no_curl; do
   assert "${name}_no_bare_privileged_install" assert_absent '^sudo apt-get install -y ' "$ROOT/$name/calls"
 done
 assert new_auto_package_fail_privileged_env grep -Fxq \

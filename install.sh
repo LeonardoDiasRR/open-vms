@@ -178,6 +178,14 @@ priv_prefix() {
   command -v sudo >/dev/null && sudo -v || return 1
   PRIV=(sudo)
 }
+# Garante curl e a cadeia de CAs antes de qualquer mutação que os use depois:
+# host saudável não chama o apt (sem custo); exige PRIV já resolvido.
+ensure_http_tools() {
+  if command -v curl >/dev/null && [[ -r /etc/ssl/certs/ca-certificates.crt ]]; then return 0; fi
+  "${PRIV[@]}" apt-get update &&
+    "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl || return 1
+  command -v curl >/dev/null && [[ -r /etc/ssl/certs/ca-certificates.crt ]]
+}
 bootstrap_host() {
   local id='' like='' version='' ubuntu='' debian='' key value token
   [[ $(uname -m) == x86_64 ]] || return 1
@@ -264,13 +272,7 @@ bootstrap_engine() (
   fi
   policy=$(LC_ALL=C apt-cache policy docker-ce) || return 1
   if official_policy "$policy" Candidate "$url"; then
-    # Repositório oficial já cadastrado: não recadastrar a fonte, mas o restante
-    # do bootstrap ainda depende de curl e da cadeia de CAs.
-    if ! command -v curl >/dev/null || [[ ! -r /etc/ssl/certs/ca-certificates.crt ]]; then
-      "${PRIV[@]}" apt-get update &&
-        "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl || return 1
-    fi
-    command -v curl >/dev/null && [[ -r /etc/ssl/certs/ca-certificates.crt ]] || return 1
+    : # Já há um candidato oficial; não recadastrar a fonte.
   else
     if grep -Eq 'Candidate: [^(]' <<< "$policy"; then return 1; fi
     # Só agora (suporte do codename confirmado por HEAD, sem mutação) o apt toca o host.
@@ -296,6 +298,9 @@ bootstrap_engine() (
     policy=$(LC_ALL=C apt-cache policy "$pkg") || return 1
     official_policy "$policy" Candidate "$url" || return 1
   done
+  # Só depois de validar todos os candidatos (sem mutação) garantimos curl+CA:
+  # um host com candidato estrangeiro rejeita antes de tocar no apt.
+  ensure_http_tools || return 1
   # O plano não pode remover pacotes do host (ex.: containerd/runc de distro em nós Kubernetes).
   plan=$(LC_ALL=C "${PRIV[@]}" apt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin) || return 1
   if grep -Eq '^(Remv|Purg)' <<< "$plan"; then return 1; fi
@@ -324,6 +329,7 @@ bootstrap_compose_plugin() {
     $1=="Remv" || $1=="Purg" { bad=1 }
     END { exit !(plugin==1 && !bad) }
   ' <<< "$plan" || return 1
+  ensure_http_tools || return 1
   "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-compose-plugin
 }
 nvidia_driver() {
@@ -396,6 +402,8 @@ prepare_nvidia() {
     nvidia_privilege || return 1
     nvidia_error='Para configurar o runtime NVIDIA é necessário o daemon Docker local administrável'
     daemon_admin || return 1
+    nvidia_error='Falha ao garantir curl e certificados para configurar o runtime NVIDIA'
+    ensure_http_tools || return 1
     say 'Configurando runtime NVIDIA e reiniciando Docker; outros contêineres podem ser afetados.'
     nvidia_error='Falha no runtime NVIDIA ou ao revalidar o daemon após reinício'
     "${PRIV[@]}" nvidia-ctk runtime configure --runtime=docker || return 1
@@ -424,6 +432,8 @@ prepare_nvidia() {
     nvidia_privilege || return 1
     nvidia_error='Para reparar CDI é necessário o daemon Docker local administrável'
     daemon_admin || return 1
+    nvidia_error='Falha ao garantir curl e certificados para reparar o CDI NVIDIA'
+    ensure_http_tools || return 1
     say 'Reparando enumeração CDI NVIDIA.'
     nvidia_error='Falha preparando ou validando dispositivos CDI NVIDIA'
     load=$(systemctl show nvidia-cdi-refresh.service --property=LoadState --value 2>/dev/null) || return 1
