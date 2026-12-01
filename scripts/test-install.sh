@@ -1012,11 +1012,11 @@ assert new_gpu_http_tools_fail_no_runtime_mutation \
 # Mesmo contrato no call site do CDI (toolkit/runtime presentes).
 run new_auto_cdi_http_tools_fail success 'CDI.*CPU' NVIDIA_PRESENT=1 NO_CURL=1 CDI_STATE=header APT_HTTP_TOOLS_FAIL=1
 assert new_auto_cdi_http_tools_fail_no_cdi_mutation \
-  assert_absent '^(mkdir /etc/cdi|nvidia-ctk cdi generate|systemctl (start|restart) nvidia-cdi-refresh\.service)' "$ROOT/new_auto_cdi_http_tools_fail/calls"
+  assert_absent '^(mkdir( -p)? /etc/cdi|nvidia-ctk cdi generate|systemctl (start|restart) nvidia-cdi-refresh\.service)' "$ROOT/new_auto_cdi_http_tools_fail/calls"
 run new_gpu_cdi_http_tools_fail failure 'reparar o CDI NVIDIA' \
   OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1 NO_CURL=1 CDI_STATE=header APT_HTTP_TOOLS_FAIL=1
 assert new_gpu_cdi_http_tools_fail_no_cdi_mutation \
-  assert_absent '^(mkdir /etc/cdi|nvidia-ctk cdi generate|systemctl (start|restart) nvidia-cdi-refresh\.service)' "$ROOT/new_gpu_cdi_http_tools_fail/calls"
+  assert_absent '^(mkdir( -p)? /etc/cdi|nvidia-ctk cdi generate|systemctl (start|restart) nvidia-cdi-refresh\.service)' "$ROOT/new_gpu_cdi_http_tools_fail/calls"
 for name in driver_absent_auto driver_absent_cpu driver_absent_gpu driver_smi_only new_gpu_sudo_denied new_auto_sudo_denied; do
   assert "${name}_no_nvidia_mutation" assert_absent '^(apt-get |nvidia-repo|nvidia-ctk (runtime|cdi generate)|systemctl (restart|start))' "$ROOT/$name/calls"
 done
