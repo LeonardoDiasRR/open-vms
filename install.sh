@@ -435,12 +435,107 @@ prepare_nvidia() {
   fi
   return 0
 }
+media_chars() {
+  local forbidden='[,:$#"'"'"'\\[:cntrl:]]'
+  [[ -n $1 && ! $1 =~ $forbidden && $1 != ' '* && $1 != *' ' ]]
+}
+media_path() {
+  local raw=$1 probe
+  reason='caracteres não aceitos no caminho de gravações'
+  media_chars "$raw" || return 1
+  [[ $raw == /* ]] || raw="$PWD/$raw"
+  reason='o destino ou um componente existente não é um diretório'
+  probe=$raw
+  while [[ $probe != / ]]; do
+    if [[ ( -e $probe || -L $probe ) && ! -d $probe ]]; then return 1; fi
+    probe=$(dirname -- "$probe") || return 1
+  done
+  reason='não foi possível resolver o caminho de gravações'
+  IFS= read -r -d '' resolved_media < <(realpath -mz -- "$raw") || return 1
+  reason='caracteres não aceitos no caminho resolvido de gravações'
+  media_chars "$resolved_media" || return 1
+  reason='o destino ou um componente existente não é um diretório'
+  media_ancestor=$resolved_media
+  while [[ ! -d $media_ancestor ]]; do
+    [[ ! -e $media_ancestor && ! -L $media_ancestor ]] || return 1
+    media_ancestor=$(dirname -- "$media_ancestor") || return 1
+  done
+  reason=''
+}
+create_media() {
+  local prompted=$1
+  if [[ -d $MEDIA_DIR ]]; then
+    say 'Preservando proprietário e permissões do destino de gravações existente.'
+    return 0
+  fi
+  if (( prompted )); then FS=(); else fs_for_path "$MEDIA_DIR"; fi
+  "${FS[@]}" mkdir -p -- "$(dirname -- "$MEDIA_DIR")" &&
+    "${FS[@]}" mkdir -m 700 -- "$MEDIA_DIR" &&
+    "${FS[@]}" chown --no-dereference "$(id -u):$(id -g)" "$MEDIA_DIR"
+}
+choose_media() {
+  local default_dir="$INSTALL_DIR/archive" answer raw eof reason resolved_media media_ancestor prompted tty_fd free
+  local interactive=0
+  if [[ ! -v OPENVMS_MEDIA_DIR ]] && { exec {tty_fd}<>/dev/tty; } 2>/dev/null; then
+    # read -n 0 valida o descritor de leitura sem consumir uma resposta.
+    if IFS= read -r -n 0 -u "$tty_fd"; then interactive=1; else exec {tty_fd}>&-; fi
+  fi
+  while :; do
+    reason='' eof=0 prompted=0 answer=''
+    if (( interactive )); then
+      printf 'Diretório de gravações [padrão: ./archive em %s]: ' "$INSTALL_DIR" >&"$tty_fd" ||
+        die 'Não foi possível escrever no terminal.'
+      if ! IFS= read -r -u "$tty_fd" answer; then
+        answer=''; eof=1
+        printf '\n' >&"$tty_fd"
+      fi
+      if [[ -n $answer ]]; then prompted=1; fi
+    fi
+    raw=${answer:-${OPENVMS_MEDIA_DIR:-$default_dir}}
+    if media_path "$raw"; then
+      if (( ! prompted )) && [[ -z ${OPENVMS_MEDIA_DIR:-} && $resolved_media != "$default_dir" ]]; then
+        reason='o padrão ./archive não pode redirecionar para fora do destino gerenciado'
+      elif (( prompted )) && [[ ! -d $resolved_media && ( ! -w $media_ancestor || ! -x $media_ancestor ) ]]; then
+        reason='sem permissão de escrita ou travessia no ancestral do destino'
+      else
+        MEDIA_DIR=$resolved_media
+        create_media "$prompted" && break
+        reason='não foi possível criar o destino com as permissões exigidas'
+      fi
+    fi
+    if (( ! interactive || eof )); then
+      die "$reason. Corrija o destino ou informe OPENVMS_MEDIA_DIR."
+    fi
+    printf '%s. Informe outro caminho.\n' "$reason" >&"$tty_fd"
+  done
+  if (( interactive )); then exec {tty_fd}>&-; fi
+  free=$(df -B1 --output=avail -- "$MEDIA_DIR" | awk 'NR==2 {print $1}') ||
+    die 'Não foi possível consultar espaço livre no destino de gravações.'
+  [[ $free =~ ^[0-9]+$ ]] || die 'Não foi possível determinar os bytes livres no destino de gravações.'
+  say "Destino das gravações: $MEDIA_DIR; $free bytes livres."
+  if (( 10#$free < 100000000000 )); then say 'Aviso: menos de 100 GB livres no volume de gravações.'; fi
+  fs_for_path "$INSTALL_DIR"
+}
+check_media_mount_writable() {
+  local id=$1 mounts
+  mounts=$(docker_probe inspect --format '{{json .Mounts}}' "$id" 2>/dev/null) || return 1
+  python3 -c '
+import json, sys
+mounts = json.load(sys.stdin)
+sys.exit(0 if any(m.get("Type") == "bind" and m.get("Source") == sys.argv[1]
+                  and m.get("Destination") == "/mnt/archive/openvms" and m.get("RW") is True
+                  for m in mounts) else 1)
+' "$MEDIA_DIR" <<< "$mounts" || return 1
+  # shellcheck disable=SC2016 # Expansão acontece no shell do serviço.
+  timeout --signal=TERM --kill-after=3s 10s "${DOCKER[@]}" exec "$id" sh -c \
+    'f=$(mktemp /mnt/archive/openvms/.openvms-write.XXXXXXXX) && rm -f -- "$f"' >/dev/null 2>&1
+}
 [ "$(uname -s)" = Linux ] || die "Somente Linux é suportado."
 (umask 077; mkdir -p -- "$log_dir") || die "Não foi possível criar o diretório de logs em $log_dir."
 log_file="$(mktemp "$log_dir/install.XXXXXXXX.log")" || die "Não foi possível criar o log em $log_dir."
 say "Log: $log_file"
 valid_dir "$INSTALL_DIR" OPENVMS_INSTALL_DIR
-valid_dir "$MEDIA_DIR" OPENVMS_MEDIA_DIR
+if [[ -n ${OPENVMS_MEDIA_DIR:-} ]]; then valid_dir "$OPENVMS_MEDIA_DIR" OPENVMS_MEDIA_DIR; fi
 case "$VARIANT" in auto|cpu|gpu) ;; *) die "OPENVMS_VARIANT deve ser auto, cpu ou gpu." ;; esac
 for limit in "$PULL_TIMEOUT" "$START_TIMEOUT" "$HEALTH_TIMEOUT"; do
   [[ "$limit" =~ ^[1-9][0-9]{0,5}$ ]] || die "Timeouts devem ser inteiros positivos em segundos, com até seis dígitos."
@@ -585,6 +680,7 @@ fs_for_path "$INSTALL_DIR"
 [ ! -e "$INSTALL_DIR/.env" ] || [ -f "$INSTALL_DIR/.env" ] || die ".env não é um arquivo regular."
 if [ ! -f "$INSTALL_DIR/.env" ]; then
   [[ -z "$existing_stack$known_data" ]] || die "Há contêineres ou volumes OpenVMS sem .env. Restaure a configuração original. Não gere novas credenciais."
+  choose_media
   command -v openssl >/dev/null || die "openssl é necessário para criar um segredo."
   password="$(openssl rand -hex 32)"
   env_tmp="$("${FS[@]}" mktemp "$INSTALL_DIR/.env.tmp.XXXXXXXX")" || die "Não foi possível criar o .env temporário."
@@ -597,6 +693,7 @@ if [ ! -f "$INSTALL_DIR/.env" ]; then
   env_tmp=''
   say "Credenciais geradas em $INSTALL_DIR/.env (permissão restrita)."
 else
+  MEDIA_DIR="${OPENVMS_MEDIA_DIR:-$INSTALL_DIR/archive}"
   say "Preservando $INSTALL_DIR/.env."
 fi
 # Nunca interprete .env como shell: ela pode conter texto que executaria comandos.
@@ -626,7 +723,10 @@ unset env_text
 [[ "$pg_url" == postgres://* || "$pg_url" == postgresql://* ]] || die "OPENVMS_PG_URL inválida."
 valid_dir "$env_media" OVMS_MEDIA_PATH
 if [ "${OPENVMS_MEDIA_DIR+x}" ] && [ "$MEDIA_DIR" != "$env_media" ]; then
-  die "OPENVMS_MEDIA_DIR difere de OVMS_MEDIA_PATH existente; ajuste .env explicitamente."
+  if ! IFS= read -r -d '' normalized_media < <(realpath -mz -- "$MEDIA_DIR") ||
+    [[ $normalized_media != "$env_media" ]]; then
+    die "OPENVMS_MEDIA_DIR difere de OVMS_MEDIA_PATH existente; ajuste .env explicitamente."
+  fi
 fi
 MEDIA_DIR="$env_media"
 unset env_media REPLY
@@ -709,14 +809,9 @@ if [ "$mode" != 600 ]; then
   fi
   say "Permissões de .env corrigidas para 600."
 fi
-if [ -e "$MEDIA_DIR" ]; then
-  [ -d "$MEDIA_DIR" ] || die "$MEDIA_DIR existe e não é um diretório."
-  say "Preservando proprietário e permissões do destino de gravações existente."
-else
-  fs_for_path "$MEDIA_DIR"
-  "${FS[@]}" mkdir -p "$MEDIA_DIR"
-  "${FS[@]}" chown "$(id -u):$(id -g)" "$MEDIA_DIR"
-  "${FS[@]}" chmod 700 "$MEDIA_DIR"
+if [[ -e $MEDIA_DIR && ! -d $MEDIA_DIR ]]; then die "$MEDIA_DIR existe e não é um diretório."; fi
+if [[ ! -d $MEDIA_DIR ]]; then
+  create_media 0 || die 'Não foi possível criar o destino de gravações; preserve .env e confira as permissões.'
 fi
 fs_for_path "$INSTALL_DIR"
 if [ ! -e "$INSTALL_DIR/conf/config.yaml" ]; then
@@ -729,6 +824,7 @@ if [ ! -e "$INSTALL_DIR/conf/config.yaml" ]; then
   fi
 fi
 command -v curl >/dev/null || die 'Instale curl e execute novamente; a verificação HTTP depende dele.'
+command -v python3 >/dev/null || die 'Instale python3 para validar a montagem de gravações.'
 pull_deadline=$((SECONDS + PULL_TIMEOUT))
 pull_retried=0
 select_compose "$selected"
@@ -772,7 +868,8 @@ else
 fi
 expected_image_id="$(docker_probe image inspect --format '{{.Id}}' "$image" 2>/dev/null)" || die "Imagem selecionada indisponível após o download."
 actual_revision="$(docker_probe image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image" 2>/dev/null)" || die "Não foi possível consultar a revisão da imagem."
-[[ "$actual_revision" == "$source_revision" ]] || die "A revisão da imagem não corresponde a deploy/images.env."
+[[ "$actual_revision" == "$source_revision" ]] || \
+  die 'A imagem publicada não carrega os metadados exigidos para a revisão em deploy/images.env. Confira-a com scripts/verify-images.sh.'
 say "Inicialização dos serviços (limite: ${START_TIMEOUT}s)..."
 run_compose "$START_TIMEOUT" up "${up_args[@]}" || \
   die "Inicialização dos serviços falhou (código $?). Contêineres podem ter sido criados ou alterados. Preserve .env, banco e gravações." "$?"
@@ -813,6 +910,8 @@ while (( SECONDS < deadline )); do
     && curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:7101/api/v1/health; then
     [[ "$(docker_probe inspect --format '{{.Image}}' "$api_id")" == "$expected_image_id" ]] || die "A API não está executando a imagem selecionada."
     if web_matches_image; then
+      check_media_mount_writable "$api_id" ||
+        die 'A montagem de gravações não está ativa ou não é gravável pela API. Os serviços podem estar ativos; preserve .env e os dados, corrija o acesso e execute novamente.'
       say "Instalação validada: API saudável e interface da imagem selecionada acessível."
       say "Interface web: http://IP_DO_SERVIDOR:7102"
       say "Altere a senha inicial do administrador no primeiro acesso."
