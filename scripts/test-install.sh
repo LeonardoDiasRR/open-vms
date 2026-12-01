@@ -98,6 +98,7 @@ case "$1" in
       *) unexpected ;;
     esac
     [[ "${files[*]}" == "$expected_files" && "$PWD" == "$OPENVMS_INSTALL_DIR" ]] || unexpected
+    printf '%s\n' "${files[@]}" > "$MOCK_STATE/compose-files"
     case "$1" in
       config)
         case "$2" in
@@ -192,17 +193,134 @@ case "$1" in
     case "$*" in
       *'{{json .Mounts}}'*)
         case ${MOUNT_STATE:-good} in missing) echo '[]'; exit 0 ;; esac
-        python3 - "$OPENVMS_INSTALL_DIR/.env" "${MOUNT_STATE:-good}" <<'PY'
-import json, pathlib, sys
-source = next(line.split('=', 1)[1] for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
-              if line.startswith('OVMS_MEDIA_PATH='))
-if len(source) > 1 and source[0] == source[-1] and source[0] in "\"'":
-    source = source[1:-1]
-if sys.argv[2] == 'wrong':
-    source = '/other'
-print(json.dumps([{'Type': 'bind', 'Source': source, 'Destination': '/mnt/archive/openvms',
-                  'RW': sys.argv[2] != 'readonly'}]))
+        source=$(python3 - "$OPENVMS_INSTALL_DIR" "$MOCK_STATE/compose-files" \
+          "$OPENVMS_INSTALL_DIR/.env" <<'PY'
+import os, re, sys
+
+root, files_path, env_path = sys.argv[1:4]
+DEST = '/mnt/archive/openvms'
+env = {}
+if os.path.isfile(env_path):
+    with open(env_path, encoding='utf-8') as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            key = key.strip()
+            if key.startswith('export '):
+                key = key[7:]
+            value = value.strip()
+            if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            env[key] = value
+
+def expand(value):
+    def braced(match):
+        name, operator, default = match.groups()
+        current = env.get(name)
+        if operator is not None and operator.startswith('?') and (current is None or current == ''):
+            raise ValueError('variavel obrigatoria ausente')
+        if current is None:
+            return value_default(default, '')
+        if current == '' and default is not None:
+            return value_default(default, '')
+        return current
+
+    def value_default(default, fallback):
+        return fallback if default is None else default
+
+    value = re.sub(r'\$\{([^}:]+)(?::([-?]{1,2})([^}]*))?\}', braced, value)
+    return re.sub(r'\$([A-Za-z_][A-Za-z0-9_]*)', lambda m: env.get(m.group(1), ''), value)
+
+def parse_file(path):
+    with open(path, encoding='utf-8') as handle:
+        lines = handle.read().splitlines()
+    in_services = in_api = in_volumes = False
+    services_indent = api_indent = volumes_indent = None
+    entry = None
+    found = []
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith('#'):
+            continue
+        indent = len(raw) - len(raw.lstrip(' '))
+        text = raw.strip()
+        if in_volumes and entry is not None and indent <= volumes_indent:
+            found.append(entry)
+            entry = None
+        if in_volumes and indent <= volumes_indent:
+            in_volumes = False
+        if in_api and indent <= api_indent and not in_volumes:
+            in_api = False
+        if in_services and indent <= services_indent and not (in_api or in_volumes):
+            in_services = False
+        if indent == 0 and text == 'services:':
+            in_services, services_indent = True, 0
+            continue
+        if in_services and not in_api and indent == services_indent + 2 and text == 'api:':
+            in_api, api_indent = True, indent
+            continue
+        if in_api and not in_volumes and indent == api_indent + 2 and text == 'volumes:':
+            in_volumes, volumes_indent = True, indent
+            continue
+        if in_volumes:
+            if text.startswith('-'):
+                if entry is not None:
+                    found.append(entry)
+                    entry = None
+                item = text[1:].strip()
+                if re.match(r'^[A-Za-z_][A-Za-z0-9_.-]*:(?:\s|$)', item):
+                    key, value = item.split(':', 1)
+                    entry = {key.strip(): expand(value.strip())}
+                else:
+                    found.append(expand(item))
+            elif entry is not None and indent > volumes_indent and ':' in text:
+                key, value = text.split(':', 1)
+                entry[key.strip()] = expand(value.strip())
+    if entry is not None:
+        found.append(entry)
+    return found
+
+entries = []
+if not os.path.isfile(files_path):
+    raise ValueError('arquivos do Compose desconhecidos')
+with open(files_path, encoding='utf-8') as handle:
+    for rel in handle:
+        rel = rel.strip()
+        if rel:
+            path = os.path.join(root, rel)
+            if not os.path.isfile(path):
+                raise ValueError('arquivo do Compose ausente')
+            entries.extend(parse_file(path))
+
+source = None
+for item in entries:
+    candidate = None
+    if isinstance(item, str):
+        parts = item.split(':', 2)
+        if len(parts) >= 2 and parts[1] == DEST:
+            candidate = parts[0]
+    elif item.get('target', item.get('destination')) == DEST and item.get('type', 'bind') == 'bind':
+        candidate = item.get('source', '')
+        bind = item.get('bind')
+        if isinstance(bind, dict) and 'source' in bind:
+            candidate = bind['source']
+    if candidate:
+        source = candidate if candidate.startswith('/') else os.path.realpath(os.path.join(root, candidate))
+if source is None:
+    raise ValueError('bind do destino de gravacoes ausente')
+print(source)
 PY
+) || unexpected
+        [[ -n "$source" ]] || unexpected
+        case ${MOUNT_STATE:-good} in wrong) source=$OPENVMS_INSTALL_DIR ;; esac
+        printf 'media-mount %s\n' "$source" >> "$MOCK_CALLS"
+        python3 -c '
+import json, sys
+print(json.dumps([{
+    "Type": "bind", "Source": sys.argv[1], "Destination": "/mnt/archive/openvms",
+    "RW": sys.argv[2] != "readonly"}]))
+' "$source" "${MOUNT_STATE:-good}"
         ;;
       *'{{.Config.Image}}'*) cat "$active" ;;
       *'{{.Image}}'*)
@@ -502,7 +620,9 @@ echo 'nvidia-container-cli 1.18.0'
 MOCK
 cat > "$ROOT/bin/df" <<'MOCK'
 #!/usr/bin/env bash
-[[ $1 == -B1 && $2 == --output=avail && -d ${*: -1} ]] || exit 96
+path=${*: -1}
+[[ $1 == -B1 && $2 == --output=avail && -d "$path" ]] || exit 96
+printf 'df %s\n' "$path" >> "$MOCK_CALLS"
 printf 'Avail\n %s\n' "${DF_BYTES:-100000000000}"
 MOCK
 chmod +x "$ROOT/bin/"*
@@ -1018,7 +1138,10 @@ answer_rows() {
   mkdir -p "$ROOT/$name"
   printf '%s\n' "$@" > "$ROOT/$name/answers"
 }
-expect_media() { assert "$1_path" grep -Fxq "OVMS_MEDIA_PATH=$2" "$ROOT/$1/app/.env"; }
+expect_media() {
+  assert "$1_path" grep -Fxq "OVMS_MEDIA_PATH=$2" "$ROOT/$1/app/.env"
+  assert "$1_bind" grep -Fxq "media-mount $2" "$ROOT/$1/calls"
+}
 answer_rows enter ''
 answer_rows eof '<EOF>'
 answer_rows relative '../relative-archive'
@@ -1065,7 +1188,9 @@ assert checkout_fs_restored assert_absent '^sudo (mktemp|tee|ln) ' "$ROOT/srv_eq
 run below_threshold success 'Instalação validada' DF_BYTES=99999999999
 run at_threshold success 'Instalação validada' DF_BYTES=100000000000
 assert below_bytes grep -Fq '99999999999 bytes' "$ROOT/below_threshold.log"
+assert below_df_path grep -Fxq "df $ROOT/below_threshold/app/archive" "$ROOT/below_threshold/calls"
 assert threshold_bytes grep -Fq '100000000000 bytes' "$ROOT/at_threshold.log"
+assert threshold_df_path grep -Fxq "df $ROOT/at_threshold/app/archive" "$ROOT/at_threshold/calls"
 assert below_warn grep -Fq 'Aviso:' "$ROOT/below_threshold.log"
 assert threshold_no_warn assert_absent 'Aviso:' "$ROOT/at_threshold.log"
 for mount in missing wrong readonly denied; do
