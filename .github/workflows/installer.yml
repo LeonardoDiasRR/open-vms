@@ -6,54 +6,80 @@ on:
     paths:
       - .github/workflows/installer.yml
       - .dockerignore
-      - Dockerfile
-      - Dockerfile.ghcr
+      - .gitattributes
+      - 'Dockerfile*'
+      - 'client/**'
+      - 'server/**'
+      - 'conf/**'
       - docker-compose.yml
-      - conf/config.yaml
       - 'deploy/**'
       - install.sh
       - scripts/install-ffmpeg.sh
       - 'scripts/test-install*.sh'
+      - scripts/verify-images.sh
+      - scripts/publish-images.sh
+      - scripts/test-verify-images.sh
+      - scripts/ci-image-barrier.sh
+      - scripts/test-ci-barrier.sh
   pull_request:
     branches: [main]
-    paths:
-      - .github/workflows/installer.yml
-      - .dockerignore
-      - Dockerfile
-      - Dockerfile.ghcr
-      - docker-compose.yml
-      - conf/config.yaml
-      - 'deploy/**'
-      - install.sh
-      - scripts/install-ffmpeg.sh
-      - 'scripts/test-install*.sh'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  BARRIER_EVENT: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && github.event_name || 'local' }}
+  BARRIER_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+  BARRIER_HEAD: ${{ github.event.pull_request.head.sha || github.event.after || github.sha }}
+
 jobs:
+  image-manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BARRIER_HEAD }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the proposed image pins
+        shell: bash
+        run: bash scripts/ci-image-barrier.sh "$BARRIER_EVENT" "$BARRIER_BASE" "$BARRIER_HEAD" verify
+
   recovery:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ env.BARRIER_HEAD }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Test the installer and FFmpeg retry logic
+      - name: Test the installer, FFmpeg retry and registry/CI logic
+        shell: bash
         run: |
-          for script in install.sh scripts/install-ffmpeg.sh scripts/test-install*.sh; do bash -n "$script"; done
-          shellcheck install.sh scripts/install-ffmpeg.sh scripts/test-install*.sh
+          scripts=(install.sh scripts/install-ffmpeg.sh scripts/test-install*.sh
+            scripts/verify-images.sh scripts/publish-images.sh scripts/test-verify-images.sh
+            scripts/ci-image-barrier.sh scripts/test-ci-barrier.sh)
+          for script in "${scripts[@]}"; do bash -n "$script"; done
+          shellcheck "${scripts[@]}"
           bash scripts/test-install.sh
           bash scripts/test-install-ffmpeg.sh
+          bash scripts/test-verify-images.sh
+          bash scripts/test-ci-barrier.sh
+      - name: Determine whether DinD recovery is required
+        id: barrier
+        shell: bash
+        run: |
+          mode=$(bash scripts/ci-image-barrier.sh "$BARRIER_EVENT" "$BARRIER_BASE" "$BARRIER_HEAD" classify)
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
       - name: Verify anonymous GHCR installation and pull recovery on a clean daemon
+        if: steps.barrier.outputs.mode != 'none'
         timeout-minutes: 42
         shell: bash
         run: |
           set -euo pipefail
-          # The installer uses host networking and fixed names. Keep both the Docker store
-          # and the services' loopback in DinD; never mount the runner's Docker socket.
           dind=$(docker run --detach --privileged --env DOCKER_TLS_CERTDIR= --volume "$GITHUB_WORKSPACE:/src:ro" \
             docker:29-dind --host=unix:///var/run/docker.sock)
           cleanup() {
@@ -71,6 +97,6 @@ jobs:
             if (( SECONDS >= deadline )); then printf 'DinD did not start in time\n' >&2; exit 1; fi
             sleep 1
           done
-          timeout 120s docker exec "$dind" apk add --no-cache bash coreutils curl iproute2 python3
+          timeout 120s docker exec "$dind" apk add --no-cache bash coreutils curl git iproute2 openssl python3
           timeout --kill-after=10s 36m docker exec --env OPENVMS_E2E_ISOLATED=1 "$dind" \
             bash /src/scripts/test-install-ghcr.sh /src

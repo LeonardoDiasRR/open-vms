@@ -37,8 +37,13 @@ nothing pulls a camera when nobody is watching it.
 
 ## Installation
 
-Requirements: a Linux `amd64` host with Docker and the Docker Compose plugin
-(v2.24.4 or later). One command installs everything:
+Requirements: a Linux `amd64` host with a local Docker Unix socket,
+Docker Compose v2.24.4 or later, and Python 3 for the mount check. The
+installer can prepare missing Docker components on compatible Debian/Ubuntu
+hosts (including derivatives with a supported base), with root or `sudo`.
+Other Linux distributions with a working Docker Engine and Compose plugin
+remain supported; only automatic package setup is limited to Debian/Ubuntu.
+One command installs OpenVMS:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/LeonardoDiasRR/open-vms/main/install.sh | bash
@@ -49,9 +54,12 @@ curl -fsSL https://raw.githubusercontent.com/LeonardoDiasRR/open-vms/main/instal
 - Clones the `main` branch to `/opt/openvms`.
 - Downloads the prebuilt OpenVMS image from GHCR by digest. It does not
   compile code and it does not ask for a login.
-- Chooses the NVIDIA image when the NVENC encoding test passes. It chooses
-  the CPU image otherwise. It also downloads PostgreSQL, Nginx, and
-  MediaMTX.
+- On a new install, `auto` tries GPU only with a working NVIDIA driver.
+  It prepares missing toolkit/runtime components when supported; configuring
+  a missing runtime may restart the local Docker daemon. The installer
+  never installs the driver. `auto` can use CPU when NVIDIA preparation
+  or NVENC is unavailable and Docker is still working. An existing stack
+  keeps its variant and the installer does not reconfigure NVIDIA.
 - Creates `/opt/openvms/.env` with a random database password. Recordings
   go to `/opt/openvms/archive/` by default.
 - Starts the services and confirms that the API and the web interface are
@@ -64,18 +72,28 @@ curl -fsSL https://raw.githubusercontent.com/LeonardoDiasRR/open-vms/main/instal
 curl -fsSL https://raw.githubusercontent.com/LeonardoDiasRR/open-vms/main/install.sh | OPENVMS_VARIANT=gpu bash
 ```
 
-The NVIDIA variant requires a GPU with NVENC support, a compatible NVIDIA
-driver, and the [NVIDIA Container Toolkit][nvidia-toolkit].
+The NVIDIA variant requires NVENC-capable hardware and a working driver
+installed by the operator. On a supported host a new GPU installation can
+set up the [NVIDIA Container Toolkit][nvidia-toolkit] if needed.
 
 [nvidia-toolkit]: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
 
 ### Options
 
 - `OPENVMS_INSTALL_DIR` — installation directory (default `/opt/openvms`).
-- `OPENVMS_MEDIA_DIR` — recording directory, set before install (default
-  `<install-dir>/archive/`).
+- `OPENVMS_MEDIA_DIR` — absolute recording directory; setting the variable,
+  even empty, skips the question.
 - `OPENVMS_PULL_TIMEOUT` (900), `OPENVMS_START_TIMEOUT` (300),
   `OPENVMS_HEALTH_TIMEOUT` (180) — phase limits in seconds.
+
+On a fresh install with a controlling terminal, `curl | bash` asks where
+to keep recordings. Enter or EOF selects `./archive` under the installation
+directory. A relative path you type resolves from your current working
+directory, not from the checkout. Non-interactive installs use the same
+default unless `OPENVMS_MEDIA_DIR` is set. The installer reports free bytes,
+warns below 100 GB, and tests that the API can write to the mounted directory.
+An existing `.env` takes precedence: a conflicting override fails instead
+of rewriting `OVMS_MEDIA_PATH`.
 
 The installer never runs `git pull` on an existing checkout and never
 replaces its variant, digest, database, or recordings.

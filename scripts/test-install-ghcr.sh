@@ -127,6 +127,7 @@ assert_trace() {
 }
 
 stage fresh
+[[ $(ref PREVIEW) == 0 ]] || fail 'the installation E2E requires OPENVMS_IMAGE_PREVIEW=0 from deploy/images.env'
 cpu=$(ref CPU)
 gpu=$(ref GPU)
 for ref_value in "$cpu" "$gpu"; do
@@ -240,4 +241,28 @@ grep -Eiq 'manifest unknown|not found' "$scratch/missing.log"
 assert_trace failure
 containers=$(docker_cmd ps -aq)
 [[ -z $containers ]] || fail 'a container was created despite the missing digest'
-printf '\nPASS: verified the pinned CPU install and both pull-failure scenarios.\n'
+teardown
+cleanup_needed=0
+sed -i "s|^OPENVMS_IMAGE_CPU=.*|OPENVMS_IMAGE_CPU=$cpu|" deploy/images.env
+image=$cpu
+
+printf '\n== Custom recordings directory (non-interactive) ==\n'
+stage custom_media
+[[ $(ref PREVIEW) == 0 ]] || fail 'unexpected preview in custom media fixture'
+cleanup_needed=1
+media_custom="$scratch/media-custom"
+: > "$scratch/trace"
+OPENVMS_MEDIA_DIR="$media_custom" run_installer 0
+assert_trace success
+check_stack
+grep -Fxq "OVMS_MEDIA_PATH=$media_custom" .env
+api=$(compose ps -q api)
+mount_src=$(docker_cmd inspect --format '{{range .Mounts}}{{if eq .Destination "/mnt/archive/openvms"}}{{.Type}} {{.Source}} {{.RW}}{{end}}{{end}}' "$api")
+[[ $mount_src == "bind $media_custom true" ]] || fail "custom recordings bind wrong: $mount_src"
+docker_cmd exec "$api" sh -c 'printf visible > /mnt/archive/openvms/host-visible.tmp'
+[[ $(<"$media_custom/host-visible.tmp") == visible ]] || fail 'API write not visible on the daemon host'
+docker_cmd exec "$api" rm -f -- /mnt/archive/openvms/host-visible.tmp
+[[ ! -e $media_custom/host-visible.tmp ]] || fail 'temporary file survived removal from inside the API'
+teardown
+cleanup_needed=0
+printf '\nPASS: verified CPU installation, recovery and custom recordings bind.\n'
