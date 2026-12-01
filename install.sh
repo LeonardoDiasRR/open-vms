@@ -264,7 +264,13 @@ bootstrap_engine() (
   fi
   policy=$(LC_ALL=C apt-cache policy docker-ce) || return 1
   if official_policy "$policy" Candidate "$url"; then
-    : # Já há um candidato oficial; não recadastrar a fonte.
+    # Repositório oficial já cadastrado: não recadastrar a fonte, mas o restante
+    # do bootstrap ainda depende de curl e da cadeia de CAs.
+    if ! command -v curl >/dev/null || [[ ! -r /etc/ssl/certs/ca-certificates.crt ]]; then
+      "${PRIV[@]}" apt-get update &&
+        "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl || return 1
+    fi
+    command -v curl >/dev/null && [[ -r /etc/ssl/certs/ca-certificates.crt ]] || return 1
   else
     if grep -Eq 'Candidate: [^(]' <<< "$policy"; then return 1; fi
     # Só agora (suporte do codename confirmado por HEAD, sem mutação) o apt toca o host.
@@ -351,7 +357,8 @@ nvidia_apt() (
   [[ -r /etc/ssl/certs/ca-certificates.crt ]] || missing+=(ca-certificates)
   gpg --version >/dev/null 2>&1 || missing+=(gnupg)
   if (( ${#missing[@]} )); then
-    "${PRIV[@]}" apt-get update && "${PRIV[@]}" apt-get install -y "${missing[@]}" || return 1
+    "${PRIV[@]}" apt-get update &&
+      "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" || return 1
   fi
   command -v curl >/dev/null && gpg --version >/dev/null 2>&1 &&
     [[ -r /etc/ssl/certs/ca-certificates.crt ]] || return 1
@@ -364,7 +371,8 @@ nvidia_apt() (
     sed 's|^deb https://|deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://|' > "$list" || return 1
   grep -Eq '^deb \[signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg\] https://nvidia\.github\.io/libnvidia-container/' "$list" || return 1
   "${PRIV[@]}" install -m 0644 "$list" /etc/apt/sources.list.d/nvidia-container-toolkit.list &&
-    "${PRIV[@]}" apt-get update && "${PRIV[@]}" apt-get install -y nvidia-container-toolkit
+    "${PRIV[@]}" apt-get update &&
+    "${PRIV[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-container-toolkit
 )
 nvidia_privilege() {
   nvidia_error='Preparação NVIDIA exige root ou privilégio via sudo'

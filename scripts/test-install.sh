@@ -478,6 +478,14 @@ case "${url:-}" in
   *) printf 'unexpected curl %s\n' "${url:-}" >> "$MOCK_CALLS"; exit 96 ;;
 esac
 MOCK
+cat > "$ROOT/bin/wget" <<'MOCK'
+#!/usr/bin/env bash
+printf 'wget %s\n' "$*" >> "$MOCK_CALLS"
+case "$*" in
+  '-q --spider --timeout=30 --tries=1 https://download.docker.com/linux/'*'/dists/'*'/Release') ;;
+  *) printf 'unexpected wget %s\n' "$*" >> "$MOCK_CALLS"; exit 96 ;;
+esac
+MOCK
 cat > "$ROOT/bin/apt-get" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
@@ -488,6 +496,7 @@ case "$*" in
     printf 'Inst docker-compose-plugin (2.39.4 Docker:jammy [amd64])\n'
     if [[ ${APT_PLUGIN_UPGRADES_ENGINE:-0} == 1 ]]; then printf 'Inst docker-ce [28] (29 Docker:jammy [amd64])\n'; fi ;;
   'install -y ca-certificates curl gnupg') ;;
+  'install -y ca-certificates curl') ln -sf -- "$ROOT/bin/curl" "$MOCK_STATE/bin/curl" ;;
   'install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin')
     printf 'Inst docker-ce (29 Docker:jammy [amd64])\n'
     if [[ ${APT_ENGINE_PLAN_REMOVES:-0} == 1 ]]; then printf 'Remv containerd [1.6.1-0ubuntu1] []\n'; fi ;;
@@ -693,6 +702,10 @@ run() {
       fi
       export PATH="$MOCK_STATE/bin"
     done
+    for setting in "$@"; do
+      # PATH é MOCK_STATE/bin (o caso usa INSTALL_ENGINE=1): remove o curl simulado.
+      if [[ $setting == NO_CURL=1 ]]; then rm -f -- "$MOCK_STATE/bin/curl"; fi
+    done
     env "$@" setsid -w bash "$SOURCE_DIR/install.sh" </dev/null
   ) > "$ROOT/$name.log" 2>&1 || rc=$?
   case_result "$name" "$expected" "$reason" "$rc"
@@ -825,6 +838,14 @@ assert ca_install_privileged_env grep -Fxq \
   'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg' "$ROOT/engine_ubuntu/calls"
 assert engine_apply_privileged_env grep -Fxq \
   'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin' "$ROOT/engine_ubuntu/calls"
+# Repositório oficial já cadastrado sem curl: o bootstrap ainda precisa instalar
+# curl + ca-certificates (env-prefixed) antes de usá-lo, sem recadastrar a fonte.
+run engine_repo_present_no_curl success 'Instalação validada' INSTALL_ENGINE=1 DPKG_ENGINE=absent REPO_PRESENT=1 NO_CURL=1
+assert repo_present_no_registration assert_absent '^(repo |gpg |(mkdir|chmod) .*keyring)' "$ROOT/engine_repo_present_no_curl/calls"
+assert repo_present_prereq_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl' "$ROOT/engine_repo_present_no_curl/calls"
+assert repo_present_mutations calls_are engine_repo_present_no_curl '^(apt-get |systemctl (enable|disable|restart|start|stop|mask|unmask))' \
+  $'apt-get update\napt-get install -y ca-certificates curl\napt-get install --dry-run docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\napt-get install -y --no-remove docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin\nsystemctl enable --now docker.service'
 run engine_distro failure 'Debian|Ubuntu' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/alpine"
 run engine_unsupported_codename failure 'Docker CE|distribuição' INSTALL_ENGINE=1 DPKG_ENGINE=absent OPENVMS_TEST_OS_RELEASE="$ROOT/unsupported"
 assert unsupported_release_checked grep -Fxq 'curl https://download.docker.com/linux/ubuntu/dists/unsupported/Release' "$ROOT/engine_unsupported_codename/calls"
@@ -864,7 +885,7 @@ assert plugin_only_mutations calls_are plugin_only \
 assert compose_install_privileged_env grep -Fxq \
   'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove docker-compose-plugin' "$ROOT/plugin_only/calls"
 # Forma nua "sudo apt-get install -y" (sem env privilegiado) é regressão: proibida.
-for name in engine_ubuntu cli_oficial_sem_engine engine_plan_removes plugin_only; do
+for name in engine_ubuntu cli_oficial_sem_engine engine_plan_removes plugin_only engine_repo_present_no_curl; do
   assert "${name}_no_bare_privileged_install" assert_absent '^sudo apt-get install -y ' "$ROOT/$name/calls"
 done
 run plugin_broken failure 'plugin|manual' COMPOSE_PLUGIN=broken
@@ -889,6 +910,11 @@ run driver_smi_only failure 'driver NVIDIA' OPENVMS_VARIANT=gpu NVIDIA_PRESENT=1
 assert explicit_cpu_no_nvidia assert_absent '^nvidia-' "$ROOT/driver_absent_cpu/calls"
 run toolkit_install success 'Instalação validada' NVIDIA_PRESENT=1 TOOLKIT=absent GPG=absent
 assert correct_packages calls_are toolkit_install '^apt-get install' $'apt-get install -y gnupg\napt-get install -y nvidia-container-toolkit'
+# O env_reset do sudo também descarta DEBIAN_FRONTEND nas instalações NVIDIA.
+assert toolkit_prereq_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y gnupg' "$ROOT/toolkit_install/calls"
+assert toolkit_install_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-container-toolkit' "$ROOT/toolkit_install/calls"
 assert nvidia_keyring_readable calls_are toolkit_install \
   '^(curl https://nvidia\.github\.io/libnvidia-container/(gpgkey|stable/deb/nvidia-container-toolkit\.list)|chmod .*nvidia-container-toolkit-keyring\.gpg|nvidia-repo|apt-get install -y nvidia-container-toolkit)$' \
   $'curl https://nvidia.github.io/libnvidia-container/gpgkey\nchmod 0644 /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg\ncurl https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list\nnvidia-repo\napt-get install -y nvidia-container-toolkit'
@@ -897,6 +923,8 @@ run toolkit_partial success 'Instalação validada' NVIDIA_PRESENT=1 TOOLKIT=par
 assert toolkit_partial_install calls_are toolkit_partial \
   '^(curl https://nvidia\.github\.io/libnvidia-container/(gpgkey|stable/deb/nvidia-container-toolkit\.list)|chmod .*nvidia-container-toolkit-keyring\.gpg|nvidia-repo|apt-get install -y nvidia-container-toolkit)$' \
   $'curl https://nvidia.github.io/libnvidia-container/gpgkey\nchmod 0644 /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg\ncurl https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list\nnvidia-repo\napt-get install -y nvidia-container-toolkit'
+assert toolkit_partial_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-container-toolkit' "$ROOT/toolkit_partial/calls"
 run runtime_restore success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent
 assert runtime_restarted grep -Fxq 'systemctl restart docker.service' "$ROOT/runtime_restore/calls"
 run runtime_recheck_transient success 'Instalação validada' NVIDIA_PRESENT=1 RUNTIME_NVIDIA=absent RUNTIME_QUERY_FAIL=second
@@ -929,6 +957,13 @@ done
 for name in new_auto_sudo_denied new_auto_package_fail new_auto_cdi_unrepairable new_runtime_query_failed; do
   assert "${name}_cpu" calls_are "$name" '^(pull |probe |up )' $'pull cpu\nup cpu'
 done
+# Forma nua "sudo apt-get install -y" (sem env privilegiado) também é regressão
+# nas instalações NVIDIA que executam dpkg.
+for name in toolkit_install toolkit_partial new_auto_package_fail; do
+  assert "${name}_no_bare_privileged_install" assert_absent '^sudo apt-get install -y ' "$ROOT/$name/calls"
+done
+assert new_auto_package_fail_privileged_env grep -Fxq \
+  'sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-container-toolkit' "$ROOT/new_auto_package_fail/calls"
 assert dead_no_fallback assert_absent '^(pull |up )' "$ROOT/new_auto_daemon_dead/calls"
 assert transient_death_no_fallback assert_absent '^(pull |up )' "$ROOT/new_auto_daemon_recovers/calls"
 run incompatible_compose failure 'Compose' CONFIG_FAIL=1
