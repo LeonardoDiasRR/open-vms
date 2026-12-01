@@ -49,7 +49,7 @@ const { sanitize: sanitize } = require('./lib/payload-camera');
 const { appendEvent, pruneEvents } = require('./lib/events');
 const { eventRoutes } = require('./api/events');
 const { settingsRoutes } = require('./api/settings');
-const { usedPercent: usedPercent, decideLimit: decideLimit } = require('./lib/disk');
+const { runDiskRemediation } = require('./lib/disk-gate');
 const { userRoutes } = require('./api/users');
 const { accessRoutes } = require('./api/access');
 const { runRetention } = require('./lib/retention');
@@ -403,10 +403,11 @@ async function startServer(cfg = {}) {
       const outDir = path.join(currentRoot(), primary.id);
       if (mode !== 'motion') {
         await motion.disarm(cam.id).catch(() => {});
+        if (disk.limited) return;
         startIngest(primary.id, { source: deps.hubUrl(cam.id), outDir });
         continue;
       }
-      stopIngest(primary.id);
+      // arm() decides: idempotent re-arm keeps the worker, a real re-arm cuts it (report 16)
       await armMotion({ cameraId: cam.id, profileId: primary.id, outDir })
         .catch((e) => console.error(`motion: falha ao armar ${cam.id}: ${e.message}`));
     }
@@ -421,24 +422,22 @@ async function startServer(cfg = {}) {
   async function remediateDisk() {
     const base = currentRoot();
     disk.path = base;
-    let st = null;
-    try { fs.mkdirSync(base, { recursive: true }); } catch { /* exists or will fail in the statfs below */ }
-    try { st = await statfsFn(base); disk.error = null; } catch (e) { disk.error = e.message; }
-    if (!st) {
-      disk.limited = true; // fail-safe (E8): without a measurement, do NOT record — root gone, mount down
-    } else {
-      disk.used_percent = usedPercent(st);
-      disk.total_bytes = st.blocks * st.bsize;
-      disk.free_bytes = st.bavail * st.bsize;
-      const before = disk.limited;
-      disk.limited = decideLimit({ used_percent: disk.used_percent, limit: diskLimit(), limited: disk.limited });
-      if (disk.limited && !before) {
-        await appendEvent(store, { kind: 'disco', severity: 'warn',
-          message: `recordings interrupted: disk at ${disk.used_percent}% (limit ${diskLimit()}%)` });
-      }
-    }
-    if (disk.limited) { for (const profile of [...ingest.workers.keys()]) stopIngest(profile); }
-    else await rearmIngest();
+    // cut the ingest first: it is the process writing to the disk. Unarming motion afterwards also stops
+    // the detector whose session was cut, so lifting the limit re-arms from a clean state. The warning
+    // comes AFTER the cut (report 16); the catch keeps a failed write from blocking the remediation.
+    await runDiskRemediation({
+      disk,
+      measure: async () => {
+        try { fs.mkdirSync(base, { recursive: true }); } catch { /* exists or will fail in the statfs below */ }
+        return statfsFn(base);
+      },
+      limit: diskLimit,
+      cut: () => { for (const profile of [...ingest.workers.keys()]) stopIngest(profile); },
+      unarm: () => motion.disarmAll(),
+      rearm: () => rearmIngest(),
+      warn: (message) => appendEvent(store, { kind: 'disco', severity: 'warn', message })
+        .catch((e) => console.error('disk event: ' + e.message)),
+    });
     return { ...disk };
   }
 
@@ -685,10 +684,10 @@ async function startServer(cfg = {}) {
     // whose top-level recording_mode is the meta key flattened by cameraOut).
     if (cam.recording_mode !== 'motion') {
       await motion.disarm(cam.id).catch(() => {});
-      startIngest(primary.id, { source: deps.hubUrl(cam.id), outDir });
+      if (!disk.limited) startIngest(primary.id, { source: deps.hubUrl(cam.id), outDir });
       return cam;
     }
-    stopIngest(primary.id);
+    // arm() decides: idempotent re-arm keeps the worker, a real re-arm cuts it (report 16)
     await armMotion({ cameraId: cam.id, profileId: primary.id, outDir })
       .catch((e) => console.error(`motion: falha ao armar ${cam.id}: ${e.message}`));
     return cam;
