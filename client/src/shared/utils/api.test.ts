@@ -553,3 +553,62 @@ test('POLICY: POST /cameras/:id/credentials exige camera.manage', () => {
   const { POLICY } = require('../../../../server/lib/rbac.js');
   assert.equal(POLICY['POST /api/v1/cameras/:id/credentials'].cap, 'camera.manage');
 });
+
+// spec 2026-12-18 (aba URL RTSP): o metodo do cliente e a rota; a sonda e o stub de credentialProbe.
+test('probeUrl: metodo e corpo do cliente', async () => {
+  const calls: { method: string; url: string; body?: unknown }[] = [];
+  const api = new ApiClient('http://x');
+  (api as unknown as { req: (m: string, u: string, c?: unknown) => Promise<unknown> }).req =
+    (method, url, body) => { calls.push({ method, url, body }); return Promise.resolve({ status: 'rtsp', camera_id: null }); };
+  await api.probeUrl({ source: 'rtsp://h:554/a', credential: { username: 'u', password: 'p' } });
+  expect(calls).toEqual([{ method: 'POST', url: '/api/v1/devices/url-probe', body: { source: 'rtsp://h:554/a', credential: { username: 'u', password: 'p' } } }]);
+});
+
+test('POST /devices/url-probe: sonda no caminho exato, duplicata, 400 e 403 (spec 2026-12-18)', async () => {
+  const seen: Array<{ host: string; port: number; user: string; pass: string; url: string }> = [];
+  const srv = await startServer({
+    port: 0, dataDir: mkdtempSync(join(tmpdir(), 'ovms-urlprobe-')), adminUser: 'admin', adminPassword: 'pw-up',
+    rtsp: false,
+    credentialProbe: async (host: string, port: number, user: string, pass: string, _t: number, url: string | null) => {
+      seen.push({ host, port, user, pass, url: url || '' });
+      return pass === 'ruim' ? 'refused' : pass === 'mudo' ? 'unknown' : 'ok';
+    },
+  });
+  withoutPendingChange(srv, 'admin');
+  try {
+    const api = new ApiClient(`http://127.0.0.1:${srv.port}`);
+    await api.login('admin', 'pw-up');
+    const src = 'rtsp://10.0.0.9:55554/hosts/SRV/DeviceIpint.11/SourceEndpoint.video:0:0';
+    assert.deepEqual(await api.probeUrl({ source: src, credential: { username: 'rtsp', password: 'p1' } }), { status: 'rtsp', camera_id: null });
+    assert.deepEqual(await api.probeUrl({ source: src, credential: { username: 'rtsp', password: 'ruim' } }), { status: 'invalid_credential', camera_id: null });
+    assert.deepEqual(await api.probeUrl({ source: src, credential: { username: 'rtsp', password: 'mudo' } }), { status: 'rtsp', camera_id: null });
+    const last = seen[seen.length - 1];
+    assert.equal(last.host, '10.0.0.9');
+    assert.equal(last.port, 55554);
+    assert.equal(last.user, 'rtsp');
+    assert.equal(last.pass, 'mudo');
+    assert.equal(last.url, src);
+    const before = seen.length;
+    await assert.rejects(api.probeUrl({ source: src, credential: { username: 'rtsp', password: '' } }), (e: unknown) => statusOf(e) === 400);
+    assert.equal(seen.length, before);
+    await api.probeUrl({ source: 'rtsp://u:senha@10.0.0.9:55554/x', credential: { username: 'rtsp', password: 'p1' } });
+    assert.equal(seen[seen.length - 1].url, 'rtsp://10.0.0.9:55554/x');
+    // IP 127.0.0.1 on purpose: the addCamera ONVIF ladder against a non-routable IP burns 5x5s and blows
+    // vitest's default 5s timeout (same reason as the credentials test). The source keeps 10.0.0.9, so
+    // the duplicate lookup (profile source_url) and the probe host assertions are exactly the plan's.
+    const cam = await api.addCamera({
+      name: 'URL', addresses: [{ ip: '127.0.0.1', port: 55554, scheme: 'rtsp', informada: true }],
+      credential: { username: 'rtsp', password: 'p1' }, source: src,
+    });
+    assert.equal((await api.probeUrl({ source: src, credential: { username: 'rtsp', password: 'p1' } })).camera_id, cam.id);
+    await api.createUser({ username: 'viewer1', password: 'pw-viewer', profile_id: 'viewer' });
+    withoutPendingChange(srv, 'viewer1');
+    const viewer = new ApiClient(`http://127.0.0.1:${srv.port}`);
+    await viewer.login('viewer1', 'pw-viewer');
+    await assert.rejects(viewer.probeUrl({ source: src, credential: { username: 'rtsp', password: 'p1' } }), (e: unknown) => statusOf(e) === 403);
+    const brands = await api.cameraBrands();
+    assert.equal(brands.length, 8);
+    assert.ok(brands.every((b) => typeof b.primary === 'string' && b.primary.startsWith('/')));
+    assert.equal(brands.find((b) => b.name === 'Axis')!.secondary, null);
+  } finally { srv.close(); }
+});
