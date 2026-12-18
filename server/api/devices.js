@@ -361,6 +361,27 @@ function deviceRoutes(store, deps) {
       return { multichannel: classifySources(sources) === 'nvr', sources: sources.length, channels };
     },
 
+    // spec 2026-12-18 (aba URL RTSP): o wizard cola uma URL completa e manda o source SEM userinfo
+    // com a credencial separada. A sonda e o DESCRIBE autenticado no caminho exato; a rota e stateless
+    // (nao persiste candidato). camera_id quando ja existe perfil com o mesmo source_url.
+    'POST /api/v1/devices/url-probe': async ({ source, credential } = {}) => {
+      if (typeof source !== 'string' || !/^rtsp:\/\//i.test(source)) throw new AppError('field_invalid', { field: 'source' });
+      let u;
+      try { u = new URL(source); } catch { throw new AppError('field_invalid', { field: 'source' }); }
+      if (!u.hostname) throw new AppError('field_invalid', { field: 'source' });
+      const user = credential && credential.username;
+      const pass = credential && credential.password;
+      if (typeof user !== 'string' || !user || typeof pass !== 'string' || !pass) {
+        throw new AppError('field_invalid', { field: 'credential' });
+      }
+      const clean = withoutUser(source);
+      const port = Number(u.port) || 554;
+      const verdict = await (deps.rtspAuthProbe || probeRtspAuth)(u.hostname, port, user, pass, 5000, clean);
+      const status = verdict === 'refused' ? 'invalid_credential' : 'rtsp';
+      const existing = (await cat.profiles.listAll()).find((p) => p.source_url === clean);
+      return { status, camera_id: existing ? existing.camera_id : null };
+    },
+
     'POST /api/v1/devices': async (body = {}) => {
       if (!body.name) throw new AppError('name_required');
       const addrs = body.addresses || [];
