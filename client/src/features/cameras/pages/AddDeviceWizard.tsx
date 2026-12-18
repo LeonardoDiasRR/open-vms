@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import DiscoveryResults from '../components/ResultadosDescoberta';
-import { EXAMPLES, HIDDEN_PORT, defaultChannels, deviceBody, expandRange, isAdded, isCameraIneligible, invalidOctets, maskIp, parseAddress, resultsForScan, subnetEnd } from '../services/addDevice';
+import { EXAMPLES, HIDDEN_PORT, defaultChannels, deviceBody, expandRange, isAdded, isCameraIneligible, invalidOctets, maskIp, parseAddress, parseRtspUrl, resultsForScan, subnetEnd } from '../services/addDevice';
 import type { ApiClient } from '@/shared/utils/api';
-import type { Channel, DeviceChannels, Discovery } from '@/shared/utils/api';
+import type { Brand, Channel, DeviceChannels, Discovery } from '@/shared/utils/api';
 import type { ChannelState } from '../components/ResultadosDescoberta';
 import { useEsc } from '@/shared/hooks/useEsc';
 import { useModalFocus } from '@/shared/hooks/useFocoModal';
@@ -17,7 +17,7 @@ function errorMessage(e: unknown, fallback: string) {
   return status ? `${status}: ${message}` : (message || fallback);
 }
 
-type TabId = 'known' | 'subnet';
+type TabId = 'known' | 'subnet' | 'url';
 
 // Form fields and the typed credential (the password lives only in the state; the server seals it in
 // the vault).
@@ -26,11 +26,17 @@ type Credentials = { login: string; password: string };
 // Asynchronous scan state: the poll swaps the object on every tick (and restarts the effect timer).
 type ScanJob = { id: string; state: string; error?: string; found?: number };
 type RowState = { state: 'adding' | 'ok' | 'error'; message?: string };
+// Estado da aba "URL RTSP": tabela propria (a linha e sintetica, nao vira candidato persistido).
+type UrlState = {
+  value: string; probing: boolean; results: Discovery[];
+  selected: Record<string, boolean>; rows: Record<string, RowState>;
+  busy: boolean; summary: { ok: number; fail: number } | null;
+};
 // Body of POST /api/v1/discovery/scan.
 type ScanBody = { kind: 'scan'; scope: { ips: string[]; ports?: number[] }; credential?: { username: string; password: string } };
 
 // The wizard uses only these five methods of the api.
-type Api = Pick<ApiClient, 'startScan' | 'scanStatus' | 'discoveryResults' | 'addCamera' | 'deviceChannels'>;
+type Api = Pick<ApiClient, 'startScan' | 'scanStatus' | 'discoveryResults' | 'addCamera' | 'deviceChannels' | 'probeUrl' | 'cameraBrands'>;
 
 type Props = { api: Api; onClose: () => void };
 
@@ -68,6 +74,9 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
   // Channel checklist per candidate (spec decision 4). The wizard owns the state; the results
   // component only draws it.
   const [channels, setChannels] = useState<Record<string, ChannelState>>({});
+  const [url, setUrl] = useState<UrlState>({ value: '', probing: false, results: [], selected: {}, rows: {}, busy: false, summary: null });
+  const [brands, setBrands] = useState<Brand[]>([]);
+  const urlSeq = useRef(0);
 
   const updateField = (k: 'address' | 'port') => (e: ChangeEvent<HTMLInputElement>) => setFields((c) => ({ ...c, [k]: e.target.value }));
   const updateCredential = (k: 'login' | 'password') => (e: ChangeEvent<HTMLInputElement>) => setCredentials((c) => ({ ...c, [k]: e.target.value }));
@@ -81,8 +90,12 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
   const invalidStartOctets = invalidOctets(fields.start);
   const invalidEndOctets = invalidOctets(fields.end);
   const scanning = job?.state === 'running';
-  const notAdded = results.filter((r) => !isAdded(r));
-  const selectedCandidates = results.filter((r) => selected[r.id] && !isAdded(r) && !isCameraIneligible(r.status));
+  // A aba URL tem tabela propria (linha sintetica da sonda); as outras compartilham o resultado do scan.
+  const view = tab === 'url'
+    ? { results: url.results, selected: url.selected, rows: url.rows, busy: url.busy, summary: url.summary, scanning: url.probing }
+    : { results, selected, rows, busy, summary, scanning };
+  const notAdded = view.results.filter((r) => !isAdded(r));
+  const selectedCandidates = view.results.filter((r) => view.selected[r.id] && !isAdded(r) && !isCameraIneligible(r.status));
   // Multi-channel with the list open and ZERO channel marked cannot go: `channels: []` would fall into
   // the single-camera path (the defect again) — the button locks and says why in the title
   const noChannelSelected = selectedCandidates.some((r) => channels[r.id]?.list && (channels[r.id]?.marked.length ?? 0) === 0);
@@ -158,6 +171,14 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
   // calculated port
   async function search() {
     setError(null); setSummary(null); setSelected({});
+    // spec 2026-12-18: URL completa colada na aba "Endereco IP" vai para a aba "URL RTSP" com o
+    // campo preenchido (o add pelo scan perderia porta e caminho); nao dispara o scan.
+    if (/^rtsp:\/\//i.test(fields.address.trim())) {
+      urlSeq.current += 1;
+      setUrl((c) => ({ ...c, value: fields.address.trim(), results: [], selected: {}, rows: {}, summary: null }));
+      setTab('url');
+      return;
+    }
     try {
       const target = parseAddress(fields.address, fields.useDefault ? null : fields.port);
       // ponytail: the scanner only accepts an IP; a hostname or a link with a name falls into the
@@ -185,6 +206,56 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
       takeTable(s.scan_id); setScanId(s.scan_id); setResults([]);
       setJob({ ...s, id: s.scan_id });
     } catch (e) { setError(errorMessage(e, t('errors.action_failed'))); }
+  }
+
+  // Aba "URL RTSP": a referencia de URLs por fabricante vem do servidor (fonte unica: BRANDS).
+  useEffect(() => {
+    if (tab !== 'url') return undefined;
+    let alive = true;
+    api.cameraBrands().then((b) => { if (alive) setBrands(b); }).catch(() => { /* lista e referencia: falha nao bloqueia */ });
+    return () => { alive = false; };
+  }, [tab, api]);
+
+  // Sonda a URL exata (DESCRIBE autenticado no caminho). A linha e sintetica: nao vira candidato
+  // persistido (o candidato do discovery e chaveado por ip|port e nao guarda o caminho).
+  async function probeUrl() {
+    const parsed = parseRtspUrl(url.value);
+    if ('error' in parsed) { setError(t(`cameras.discovery.${parsed.error}`)); return; }
+    const seq = ++urlSeq.current;
+    setError(null);
+    setUrl((c) => ({ ...c, probing: true, summary: null }));
+    try {
+      const r = await api.probeUrl({ source: parsed.source, credential: { username: parsed.username, password: parsed.password } });
+      if (seq !== urlSeq.current) return; // sonda obsoleta: o campo mudou ou a aba fechou
+      const id = 'url:' + parsed.source;
+      const cand: Discovery = { id, ip: parsed.host, openPorts: [parsed.port], status: r.status, outcome: r.camera_id ? 'added' : 'pending' };
+      setUrl((c) => ({ ...c, probing: false, results: [cand], selected: {}, rows: {}, summary: null }));
+    } catch (e) {
+      if (seq !== urlSeq.current) return;
+      setUrl((c) => ({ ...c, probing: false }));
+      setError(`warning: ${errorMessage(e, t('errors.action_failed'))}`);
+    }
+  }
+
+  async function addUrl() {
+    const parsed = parseRtspUrl(url.value);
+    if ('error' in parsed) return;
+    const id = 'url:' + parsed.source;
+    setError(null);
+    setUrl((c) => ({ ...c, busy: true, summary: null, rows: { ...c.rows, [id]: { state: 'adding' } } }));
+    try {
+      await api.addCamera({ name: parsed.host, addresses: [{ ip: parsed.host, port: parsed.port, scheme: 'rtsp', informada: parsed.informada }], credential: { username: parsed.username, password: parsed.password }, source: parsed.source });
+      setUrl((c) => ({
+        ...c, busy: false, selected: {}, summary: { ok: 1, fail: 0 },
+        rows: { ...c.rows, [id]: { state: 'ok' } },
+        results: c.results.map((r) => (r.id === id ? { ...r, outcome: 'added' } : r)),
+      }));
+    } catch (e) {
+      setUrl((c) => ({
+        ...c, busy: false, selected: {}, summary: { ok: 0, fail: 1 },
+        rows: { ...c.rows, [id]: { state: 'error', message: errorMessage(e, t('errors.action_failed')) } },
+      }));
+    }
   }
 
   // Candidate classification (spec decision 2/4): ONLY with a typed credential — without it the
@@ -269,9 +340,9 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
         </div>
 
         <div className="nx-tabs">
-          {([['known', t('cameras.discovery.tab_known')], ['subnet', t('cameras.discovery.tab_subnet')]] as [TabId, string][]).map(([id, label]) => (
+          {([['known', t('cameras.discovery.tab_known')], ['subnet', t('cameras.discovery.tab_subnet')], ['url', t('cameras.discovery.tab_url')]] as [TabId, string][]).map(([id, label]) => (
             <button key={id} className={`nx-tab${tab === id ? ' active' : ''}`}
-              onClick={() => { setTab(id); setError(null); setSummary(null); }}>{label}</button>
+              onClick={() => { setTab(id); setError(null); setSummary(null); if (id !== 'url') urlSeq.current += 1; }}>{label}</button>
           ))}
         </div>
 
@@ -306,7 +377,7 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
                     <input className="nx-input" value={credentials.password} onChange={updateCredential('password')} autoComplete="new-password" aria-label={t('cameras.discovery.password')} />
                   </InputSenha></label>
               </>
-            ) : (
+            ) : tab === 'subnet' ? (
               <>
                 <label className="nx-field"><span className="nx-label">{t('cameras.discovery.first_ip')}</span>
                   <input className={`nx-input${invalidStartOctets.length ? ' nx-invalido' : ''}`} value={fields.start}
@@ -324,19 +395,50 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
                   </InputSenha></label>
                 {portField}
               </>
+            ) : (
+              <>
+                <div className="nx-url-row">
+                  <label className="nx-field">
+                    <span className="nx-label">{t('cameras.discovery.url_label')}</span>
+                    <input className="nx-input" value={url.value} spellCheck="false"
+                      aria-label={t('cameras.discovery.url_label')}
+                      placeholder={t('cameras.discovery.url_placeholder')}
+                      onChange={(e) => { urlSeq.current += 1; setUrl((c) => ({ ...c, value: e.target.value })); }}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void probeUrl(); } }} />
+                  </label>
+                  <button className="nx-btn" type="button" disabled={url.probing || !url.value.trim()} onClick={() => void probeUrl()}>
+                    {url.probing ? t('cameras.discovery.searching') : t('cameras.discovery.search')}
+                  </button>
+                </div>
+                <div className="nx-brands">
+                  <span className="nx-label">{t('cameras.discovery.brands_title')}</span>
+                  <div className="nx-brands-grid">
+                    {brands.filter((b) => b.primary).map((b) => (
+                      <div className="nx-brand" key={b.name}>
+                        <span className="nx-brand-name">{b.name}</span>
+                        <code>{'rtsp://usuário:' + 'senha' + '@IP:554' + b.primary}</code>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
             )}
           </div>
 
-          <div className="nx-actions nx-actions-esq">
-            {tab === 'known'
-              ? <button className="nx-btn" disabled={scanning || !fields.address.trim()} onClick={search}>{scanning ? t('cameras.discovery.searching') : t('cameras.discovery.search')}</button>
-              : <button className="nx-btn" disabled={scanning} onClick={scan}>{scanning ? t('cameras.discovery.scanning') : t('cameras.discovery.scan')}</button>}
-          </div>
+          {tab !== 'url' && (
+            <div className="nx-actions nx-actions-esq">
+              {tab === 'known'
+                ? <button className="nx-btn" disabled={scanning || !fields.address.trim()} onClick={search}>{scanning ? t('cameras.discovery.searching') : t('cameras.discovery.search')}</button>
+                : <button className="nx-btn" disabled={scanning} onClick={scan}>{scanning ? t('cameras.discovery.scanning') : t('cameras.discovery.scan')}</button>}
+            </div>
+          )}
 
-          <DiscoveryResults results={results} selected={selected} onSelect={setSelected} rows={rows}
-            busy={busy} scanning={scanning} job={job}
-            channels={channels}
-            canOpenChannels={!!credentials.login && !!credentials.password}
+          <DiscoveryResults results={view.results} selected={view.selected}
+            onSelect={tab === 'url' ? (s) => setUrl((c) => ({ ...c, selected: s })) : setSelected}
+            rows={view.rows} busy={view.busy} scanning={view.scanning}
+            job={tab === 'url' ? (view.results.length ? { found: view.results.length } : null) : job}
+            channels={tab === 'url' ? undefined : channels}
+            canOpenChannels={tab !== 'url' && !!credentials.login && !!credentials.password}
             onOpenChannels={loadChannels}
             onToggleChannel={toggleChannel} />
         </div>
@@ -344,18 +446,18 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
         <div className="nx-footer">
           {/* ponytail: the button comes BEFORE the summary — this way the confirmation text is born to
               its right and does not push the button */}
-          {results.length > 0 && !notAdded.length
+          {view.results.length > 0 && !notAdded.length
             ? <p className="muted">{t('cameras.discovery.all_added')}</p>
             : (
-              <button className="nx-btn" disabled={!selectedCandidates.length || busy || noChannelSelected} onClick={addSelected}
+              <button className="nx-btn" disabled={!selectedCandidates.length || view.busy || noChannelSelected} onClick={tab === 'url' ? addUrl : addSelected}
                 title={noChannelSelected ? t('cameras.discovery.select_channel') : undefined}>
-                {busy ? t('cameras.discovery.adding')
+                {view.busy ? t('cameras.discovery.adding')
                   : (selectedCandidates.length
                     ? t(selectedCandidates.length === 1 ? 'cameras.discovery.add_count.one' : 'cameras.discovery.add_count.other', { n: selectedCandidates.length })
                     : t('cameras.discovery.add_devices'))}
               </button>
             )}
-          {summary && <p className="muted">{t(summary.ok === 1 ? 'cameras.discovery.added_summary.one' : 'cameras.discovery.added_summary.other', { n: summary.ok, failed: summary.fail })}</p>}
+          {view.summary && <p className="muted">{t(view.summary.ok === 1 ? 'cameras.discovery.added_summary.one' : 'cameras.discovery.added_summary.other', { n: view.summary.ok, failed: view.summary.fail })}</p>}
         </div>
       </div>
     </div>

@@ -14,13 +14,16 @@ const api = {
   discoveryResults: async () => [],
   addCamera: async () => ({ id: 'c1', name: 'Camera 1', state: 'provisioning', profile_ids: [] }),
   deviceChannels: async () => ({ multichannel: true, sources: 24, channels: [] }),
+  probeUrl: async () => ({ status: 'rtsp', camera_id: null }),
+  cameraBrands: async () => [],
 };
 
 describe('AddDeviceWizard', () => {
   it('opens on the "Known address" step with title, tabs, fields and the search button', () => {
     const { container } = renderWizard(<AddDeviceWizard api={api} onClose={() => {}} />);
     expect(container.querySelector('.nx-title')).toHaveTextContent('Add devices');
-    expect(screen.getByRole('button', { name: 'Known address' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'IP address' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'URL RTSP' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Subnet scan' })).toBeInTheDocument();
     expect(screen.getByLabelText('Address')).toBeInTheDocument();
     expect(screen.getByLabelText('Password')).toBeInTheDocument();
@@ -288,55 +291,55 @@ describe('AddDeviceWizard: field focus order (spec 2026-10-27)', () => {
 // status (isCameraIneligible bloqueia apenas 'invalid_credential'), então o operador marca, clica
 // Add e só então descobre o 401. Comportamento desejado: checkbox inativo quando a credencial é
 // inválida — esta asserção falha enquanto o scan não souber distinguir.
-describe('AddDeviceWizard: credencial inválida em servidor por caminho', () => {
-  it('o checkbox fica INATIVO quando a busca com a URL do canal responde com credencial recusada', async () => {
+// CONTRATO 2026-12-18 (emenda E4 estendida): a URL com caminho no campo "Endereco IP" troca para a
+// aba URL RTSP; a credencial recusada vem da sonda (probeUrl -> invalid_credential) e o checkbox
+// fica INATIVO (regra existente do ResultadosDescoberta: isCameraIneligible).
+describe('AddDeviceWizard: credencial invalida em servidor por caminho', () => {
+  it('o checkbox fica INATIVO quando a sonda da URL do canal responde com credencial recusada', async () => {
     const apiRepro = {
-      startScan: async () => ({ scan_id: 's1', state: 'running', started_ts: '' }),
-      scanStatus: async () => ({ id: 's1', state: 'done', started_ts: '' }),
-      // status medido ao vivo (docker exec ovms-api verifyCamera, senha errada, mediamtx 8555)
-      discoveryResults: async () => [
-        // status que o servidor passa a devolver apos o encadeamento do source (sondas 1.1/1.2 verdes;
-        // medicao ao vivo com senha certa segue 'rtsp')
-        { id: '10.95.7.30|8555', ip: '10.95.7.30', openPorts: [8555], status: 'invalid_credential', scan_id: 's1', outcome: 'pending' },
-      ],
-      addCamera: async () => {
-        const e = new Error('Invalid credentials') as Error & { status: number; code: string };
-        e.status = 401; e.code = 'invalid_credentials'; throw e;
-      },
-    };
-    renderWizard(<AddDeviceWizard api={apiRepro as never} onClose={() => {}} />);
-    fireEvent.change(screen.getByLabelText('Address'), {
-      target: { value: 'rtsp://10.95.7.30:8555/81f5a2dd-09a8-482e-acc6-3d385aa017bf' },
-    });
-    fireEvent.change(screen.getByLabelText('Login'), { target: { value: 'admin' } });
-    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'SENHA-ERRADA' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
-    const checkbox = await screen.findByLabelText('Select 10.95.7.30', {}, { timeout: 4000 });
-    expect(checkbox).toBeDisabled();
-    // 2026-10-30 pos-fix: sem candidata elegivel o rotulo do botao e 'Add devices' (sem numero)
-    expect(screen.getByRole('button', { name: /^Add / })).toBeDisabled();
-  });
-});
-
-// CONTRATO 2026-10-30: "Known address" com URL completa deve levar o path ao scan (scope.source) —
-// e a unica forma do gate autenticar um servidor por caminho (mediamtx) antes do checkbox.
-describe('AddDeviceWizard: busca com URL de canal envia scope.source', () => {
-  it('o body de startScan traz a URL digitada em scope.source', async () => {
-    const bodies: unknown[] = [];
-    const apiS = {
-      startScan: async (b: unknown) => { bodies.push(b); return { scan_id: 's1', state: 'done', started_ts: '' }; },
+      startScan: async () => { throw new Error('startScan nao pode ser chamado na aba URL'); },
       scanStatus: async () => ({ id: 's1', state: 'done', started_ts: '' }),
       discoveryResults: async () => [],
       addCamera: async () => ({ id: 'c1', name: 'C', state: 'provisioning', profile_ids: [] }),
       deviceChannels: async () => ({ multichannel: false, sources: 1, channels: [] }),
+      probeUrl: async () => ({ status: 'invalid_credential', camera_id: null }),
+      cameraBrands: async () => [],
+    };
+    renderWizard(<AddDeviceWizard api={apiRepro as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), {
+      target: { value: 'rtsp://rtsp:errada@10.95.7.30:8555/81f5a2dd-09a8-482e-acc6-3d385aa017bf' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const checkbox = await screen.findByLabelText('Select 10.95.7.30', {}, { timeout: 4000 });
+    expect(checkbox).toBeDisabled();
+    // sem candidata elegivel o rotulo do botao e 'Add devices' (sem numero)
+    expect(screen.getByRole('button', { name: /^Add / })).toBeDisabled();
+  });
+});
+
+// CONTRATO 2026-12-18 (emenda E4): URL rtsp:// no campo "Endereco IP" troca para a aba URL RTSP com
+// o campo preenchido — nao dispara scan (o add pelo scan perderia porta e caminho).
+describe('AddDeviceWizard: URL rtsp:// no campo Endereco troca para a aba URL RTSP', () => {
+  it('troca de aba, preenche o campo e nao chama startScan', () => {
+    const scans: unknown[] = [];
+    const apiS = {
+      startScan: async (b: unknown) => { scans.push(b); return { scan_id: 's1', state: 'done', started_ts: '' }; },
+      scanStatus: async () => ({ id: 's1', state: 'done', started_ts: '' }),
+      discoveryResults: async () => [],
+      addCamera: async () => ({ id: 'c1', name: 'C', state: 'provisioning', profile_ids: [] }),
+      deviceChannels: async () => ({ multichannel: false, sources: 1, channels: [] }),
+      probeUrl: async () => ({ status: 'rtsp', camera_id: null }),
+      cameraBrands: async () => [],
     };
     renderWizard(<AddDeviceWizard api={apiS as never} onClose={() => {}} />);
     fireEvent.change(screen.getByLabelText('Address'), {
       target: { value: 'rtsp://10.95.7.30:8555/81f5a2dd-09a8-482e-acc6-3d385aa017bf' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
-    await waitFor(() => expect(bodies.length).toBe(1));
-    expect((bodies[0] as { scope: { source?: string } }).scope.source)
+    expect(scans.length).toBe(0);
+    expect(screen.getByRole('button', { name: 'URL RTSP' })).toHaveClass('active');
+    expect((screen.getByLabelText('URL RTSP') as HTMLInputElement).value)
       .toBe('rtsp://10.95.7.30:8555/81f5a2dd-09a8-482e-acc6-3d385aa017bf');
   });
 });
@@ -698,4 +701,93 @@ describe('AddDeviceWizard: sem limite de tempo na varredura', () => {
     expect(screen.queryByText('10.69.36.56:554')).not.toBeInTheDocument();
     vi.useRealTimers();
   }, 15_000);
+});
+
+describe('AddDeviceWizard: aba URL RTSP (spec 2026-12-18)', () => {
+  const URL_RAW = 'rtsp://rtsp:Teste%40123%23x@hf7093sekm3.sn.mynetname.net:55554/hosts/SRVRONDVMS3/DeviceIpint.11/SourceEndpoint.video:0:0';
+  const SRC = 'rtsp://hf7093sekm3.sn.mynetname.net:55554/hosts/SRVRONDVMS3/DeviceIpint.11/SourceEndpoint.video:0:0';
+  const HOST = 'hf7093sekm3.sn.mynetname.net';
+  const urlApi = (over: Record<string, unknown> = {}) => ({
+    startScan: async () => { throw new Error('startScan nao pode ser chamado na aba URL'); },
+    scanStatus: async () => ({ id: 's1', state: 'done', started_ts: '' }),
+    discoveryResults: async () => [],
+    addCamera: async () => ({ id: 'c1', name: 'C', state: 'provisioning', profile_ids: [] }),
+    deviceChannels: async () => ({ multichannel: false, sources: 1, channels: [] }),
+    probeUrl: async () => ({ status: 'rtsp', camera_id: null }),
+    cameraBrands: async () => [{ name: 'Hikvision', primary: '/Streaming/Channels/101', secondary: '/Streaming/Channels/102' }],
+    ...over,
+  });
+
+  it('mostra campo, botao Pesquisar na mesma linha e marcas; sem Login, Senha ou Testar', async () => {
+    const { container } = renderWizard(<AddDeviceWizard api={urlApi() as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    expect(screen.getByLabelText('URL RTSP')).toBeInTheDocument();
+    expect(container.querySelector('.nx-url-row button.nx-btn')).not.toBeNull();
+    expect(screen.queryByLabelText('Login')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /test/i })).not.toBeInTheDocument();
+    expect(await screen.findByText('rtsp://usuário:' + 'senha' + '@IP:554/Streaming/Channels/101')).toBeInTheDocument();
+  });
+
+  it('Pesquisar chama probeUrl com source sem userinfo e credencial decodificada; lista host:porta/RTSP', async () => {
+    const calls: unknown[] = [];
+    const apiU = urlApi({ probeUrl: async (b: unknown) => { calls.push(b); return { status: 'rtsp', camera_id: null }; } });
+    renderWizard(<AddDeviceWizard api={apiU as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: URL_RAW } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    expect(await screen.findByText(`${HOST}:55554`)).toBeInTheDocument();
+    expect(screen.getByText('RTSP')).toBeInTheDocument();
+    expect(calls).toEqual([{ source: SRC, credential: { username: 'rtsp', password: 'Teste@123#x' } }]);
+  });
+
+  it('status invalid_credential desabilita o checkbox', async () => {
+    const apiU = urlApi({ probeUrl: async () => ({ status: 'invalid_credential', camera_id: null }) });
+    renderWizard(<AddDeviceWizard api={apiU as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: URL_RAW } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    const cb = await screen.findByLabelText(`Select ${HOST}`);
+    expect(cb).toBeDisabled();
+  });
+
+  it('camera_id na resposta marca a linha como adicionada', async () => {
+    const apiU = urlApi({ probeUrl: async () => ({ status: 'rtsp', camera_id: 'cam-1' }) });
+    renderWizard(<AddDeviceWizard api={apiU as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: URL_RAW } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    expect(await screen.findByText('✓ Added')).toBeInTheDocument();
+    expect(screen.getByLabelText(`Select ${HOST}`)).toBeDisabled();
+  });
+
+  it('URL sem credencial mostra erro e nao chama probeUrl', async () => {
+    const calls: unknown[] = [];
+    const apiU = urlApi({ probeUrl: async (b: unknown) => { calls.push(b); return { status: 'rtsp', camera_id: null }; } });
+    const { container } = renderWizard(<AddDeviceWizard api={apiU as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: 'rtsp://host:55554/hosts/x' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    expect(container.querySelector('.nx-err')?.textContent).toBe('enter user and password in the URL');
+    expect(calls.length).toBe(0);
+  });
+
+  it('Adicionar chama addCamera com source sem userinfo, credencial e endereco; a linha fica adicionada', async () => {
+    const sent: unknown[] = [];
+    const apiU = urlApi({ addCamera: async (b: unknown) => { sent.push(b); return { id: 'c1', name: 'C', state: 'provisioning', profile_ids: [] }; } });
+    renderWizard(<AddDeviceWizard api={apiU as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: URL_RAW } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    fireEvent.click(await screen.findByLabelText(`Select ${HOST}`));
+    fireEvent.click(screen.getByRole('button', { name: 'Add 1 device' }));
+    await waitFor(() => expect(sent.length).toBe(1));
+    expect(sent[0]).toEqual({
+      name: HOST,
+      addresses: [{ ip: HOST, port: 55554, scheme: 'rtsp', informada: true }],
+      credential: { username: 'rtsp', password: 'Teste@123#x' },
+      source: SRC,
+    });
+    expect(await screen.findByText('✓ Added')).toBeInTheDocument();
+  });
 });
