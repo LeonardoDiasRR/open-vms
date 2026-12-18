@@ -89,7 +89,7 @@ function isKnownBrand({ manufacturer = '', model = '' } = {}) {
 }
 
 // display names for the "Report manufacturer" combobox (a new row in the table = a new brand there)
-function listBrands() { return BRANDS.map((m) => ({ name: m.name })); }
+function listBrands() { return BRANDS.map((m) => ({ name: m.name, primary: m.primary, secondary: m.secondary })); }
 
 // canonical name -> table row (case-insensitive, tolerates spaces); null = outside the table (the 400 base)
 function brandByName(name) {
