@@ -90,8 +90,7 @@ export default function DiscoveryResults({ results, selected, onSelect, rows, bu
                   </td>
                   <td>{[r.manufacturer, r.model].filter(Boolean).join(' ') || r.name || HIDDEN_PORT}</td>
                   <td>{statusLabel[r.status ?? ''] || ''}</td>
-                  {/* missing key: cameras.discovery.added */}
-                  <td className="nx-col-situacao">{added ? '✓ Added' : rowLabel(r.id)}</td>
+                  <td className="nx-col-situacao">{added ? `✓ ${t('cameras.discovery.added')}` : rowLabel(r.id)}</td>
                   <td className="nx-col-sel">
                     <input type="checkbox" checked={!!selected[r.id]} disabled={added || busy || ineligible}
                       // missing key: cameras.discovery.select_one ({ip})

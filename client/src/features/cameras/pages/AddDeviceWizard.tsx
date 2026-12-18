@@ -35,7 +35,7 @@ type UrlState = {
 // Body of POST /api/v1/discovery/scan.
 type ScanBody = { kind: 'scan'; scope: { ips: string[]; ports?: number[] }; credential?: { username: string; password: string } };
 
-// The wizard uses only these five methods of the api.
+// The wizard uses only these seven methods of the api.
 type Api = Pick<ApiClient, 'startScan' | 'scanStatus' | 'discoveryResults' | 'addCamera' | 'deviceChannels' | 'probeUrl' | 'cameraBrands'>;
 
 type Props = { api: Api; onClose: () => void };
@@ -175,7 +175,7 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
     // campo preenchido (o add pelo scan perderia porta e caminho); nao dispara o scan.
     if (/^rtsp:\/\//i.test(fields.address.trim())) {
       urlSeq.current += 1;
-      setUrl((c) => ({ ...c, value: fields.address.trim(), results: [], selected: {}, rows: {}, summary: null }));
+      setUrl((c) => ({ ...c, value: fields.address.trim(), probing: false, results: [], selected: {}, rows: {}, summary: null }));
       setTab('url');
       return;
     }
@@ -219,6 +219,7 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
   // Sonda a URL exata (DESCRIBE autenticado no caminho). A linha e sintetica: nao vira candidato
   // persistido (o candidato do discovery e chaveado por ip|port e nao guarda o caminho).
   async function probeUrl() {
+    if (url.probing || !url.value.trim()) return;
     const parsed = parseRtspUrl(url.value);
     if ('error' in parsed) { setError(t(`cameras.discovery.${parsed.error}`)); return; }
     const seq = ++urlSeq.current;
@@ -342,7 +343,7 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
         <div className="nx-tabs">
           {([['known', t('cameras.discovery.tab_known')], ['subnet', t('cameras.discovery.tab_subnet')], ['url', t('cameras.discovery.tab_url')]] as [TabId, string][]).map(([id, label]) => (
             <button key={id} className={`nx-tab${tab === id ? ' active' : ''}`}
-              onClick={() => { setTab(id); setError(null); setSummary(null); if (id !== 'url') urlSeq.current += 1; }}>{label}</button>
+              onClick={() => { setTab(id); setError(null); setSummary(null); if (id !== 'url') { urlSeq.current += 1; setUrl((c) => ({ ...c, probing: false })); } }}>{label}</button>
           ))}
         </div>
 
@@ -403,7 +404,7 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
                     <input className="nx-input" value={url.value} spellCheck="false"
                       aria-label={t('cameras.discovery.url_label')}
                       placeholder={t('cameras.discovery.url_placeholder')}
-                      onChange={(e) => { urlSeq.current += 1; setUrl((c) => ({ ...c, value: e.target.value })); }}
+                      onChange={(e) => { urlSeq.current += 1; setUrl((c) => ({ ...c, value: e.target.value, probing: false, results: [], selected: {}, rows: {}, summary: null })); }}
                       onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void probeUrl(); } }} />
                   </label>
                   <button className="nx-btn" type="button" disabled={url.probing || !url.value.trim()} onClick={() => void probeUrl()}>
@@ -416,7 +417,7 @@ export default function AddDeviceWizard({ api, onClose }: Props) {
                     {brands.filter((b) => b.primary).map((b) => (
                       <div className="nx-brand" key={b.name}>
                         <span className="nx-brand-name">{b.name}</span>
-                        <code>{'rtsp://usuário:' + 'senha' + '@IP:554' + b.primary}</code>
+                        <code>{'rtsp://usuário:***@IP:554' + b.primary}</code>
                       </div>
                     ))}
                   </div>

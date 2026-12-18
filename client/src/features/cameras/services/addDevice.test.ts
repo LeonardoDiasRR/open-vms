@@ -246,5 +246,7 @@ describe('parseRtspUrl', () => {
     expect(parseRtspUrl('http://u:p@host/x')).toEqual({ error: 'url_err_scheme' });
     expect(parseRtspUrl('   ')).toEqual({ error: 'url_err_required' });
     expect(parseRtspUrl('rtsp://u:p@host:0/x')).toEqual({ error: 'url_err_port' });
+    expect(parseRtspUrl('rtsp://u:p@host:99999/x')).toEqual({ error: 'url_err_port' });
+    expect(parseRtspUrl('rtsp://u:p@host:65536/x')).toEqual({ error: 'url_err_port' });
   });
 });

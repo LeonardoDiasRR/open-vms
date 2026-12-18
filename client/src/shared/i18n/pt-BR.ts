@@ -195,7 +195,7 @@ export const ptBR: Record<MessageKey, string> = {
   'cameras.discovery.row_error': 'Falha ao ler este dispositivo',
   'cameras.discovery.warning_prefix': 'Aviso',
   'cameras.discovery.url_label': 'URL RTSP',
-  'cameras.discovery.url_placeholder': 'rtsp://usuário:senha@host:porta/caminho',
+  'cameras.discovery.url_placeholder': 'rtsp://usuário:***@host:porta/caminho',
   'cameras.discovery.brands_title': 'URLs RTSP por fabricante',
   'cameras.discovery.url_err_required': 'informe a URL RTSP',
   'cameras.discovery.url_err_scheme': 'URL RTSP inválida: use rtsp://',

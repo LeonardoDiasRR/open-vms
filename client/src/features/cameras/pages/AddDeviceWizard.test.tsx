@@ -285,12 +285,6 @@ describe('AddDeviceWizard: field focus order (spec 2026-10-27)', () => {
   });
 });
 
-// REPRO 2026-10-30 (verde apos o encadeamento source->gate): servidor por caminho (mediamtx) com senha errada.
-// Medido ao vivo no container dev: verifyCamera acha o canal na raiz (400 -> 'unknown'), NAO ve a
-// recusa e devolve status 'rtsp' — o mesmo status de uma credencial válida. O checkbox deriva só do
-// status (isCameraIneligible bloqueia apenas 'invalid_credential'), então o operador marca, clica
-// Add e só então descobre o 401. Comportamento desejado: checkbox inativo quando a credencial é
-// inválida — esta asserção falha enquanto o scan não souber distinguir.
 // CONTRATO 2026-12-18 (emenda E4 estendida): a URL com caminho no campo "Endereco IP" troca para a
 // aba URL RTSP; a credencial recusada vem da sonda (probeUrl -> invalid_credential) e o checkbox
 // fica INATIVO (regra existente do ResultadosDescoberta: isCameraIneligible).
@@ -726,7 +720,7 @@ describe('AddDeviceWizard: aba URL RTSP (spec 2026-12-18)', () => {
     expect(screen.queryByLabelText('Login')).not.toBeInTheDocument();
     expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /test/i })).not.toBeInTheDocument();
-    expect(await screen.findByText('rtsp://usuário:' + 'senha' + '@IP:554/Streaming/Channels/101')).toBeInTheDocument();
+    expect(await screen.findByText('rtsp://usuário:***@IP:554/Streaming/Channels/101')).toBeInTheDocument();
   });
 
   it('Pesquisar chama probeUrl com source sem userinfo e credencial decodificada; lista host:porta/RTSP', async () => {
@@ -789,5 +783,28 @@ describe('AddDeviceWizard: aba URL RTSP (spec 2026-12-18)', () => {
       source: SRC,
     });
     expect(await screen.findByText('✓ Added')).toBeInTheDocument();
+  });
+
+  it('editar o campo depois da sonda limpa a tabela e destrava o botao', async () => {
+    renderWizard(<AddDeviceWizard api={urlApi() as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: URL_RAW } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    expect(await screen.findByText(`${HOST}:55554`)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: URL_RAW + '/x' } });
+    expect(screen.queryByText(`${HOST}:55554`)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled();
+  });
+
+  it('sair da aba durante a sonda nao deixa o botao preso em Searching', async () => {
+    const apiU = urlApi({ probeUrl: () => new Promise(() => {}) });
+    renderWizard(<AddDeviceWizard api={apiU as never} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    fireEvent.change(screen.getByLabelText('URL RTSP'), { target: { value: URL_RAW } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+    expect(screen.getByRole('button', { name: /Searching/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'IP address' }));
+    fireEvent.click(screen.getByRole('button', { name: 'URL RTSP' }));
+    expect(screen.getByRole('button', { name: 'Search' })).toBeEnabled();
   });
 });

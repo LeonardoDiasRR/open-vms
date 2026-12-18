@@ -162,6 +162,17 @@ export function parseRtspUrl(value: unknown): ParsedRtspUrl | { error: RtspUrlEr
   const v = String(value ?? '').trim();
   if (!v) return { error: 'url_err_required' };
   if (!/^rtsp:\/\//i.test(v)) return { error: 'url_err_scheme' };
+  // Porta fora de 1..65535 sai como url_err_port (new URL lanca para >65535 e aceita 0).
+  const authority = v.slice(v.indexOf('://') + 3).split(/[/?#]/)[0];
+  const hostport = authority.slice(authority.lastIndexOf('@') + 1);
+  const colon = hostport.startsWith('[') ? hostport.indexOf(']:') : hostport.lastIndexOf(':');
+  if (colon >= 0) {
+    const token = hostport.slice(hostport.startsWith('[') ? colon + 2 : colon + 1);
+    if (/^\d+$/.test(token)) {
+      const n = Number(token);
+      if (n < 1 || n > 65535) return { error: 'url_err_port' };
+    }
+  }
   let u: URL;
   try { u = new URL(v); } catch { return { error: 'url_err_invalid' }; }
   if (!u.hostname) return { error: 'url_err_host' };
