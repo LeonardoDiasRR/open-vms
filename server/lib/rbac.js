@@ -92,6 +92,7 @@ const POLICY = {
   // GLOBAL management: create camera, discovery, groups, layouts, DVR. A1: GET /exports leaves viewer.
   'POST /api/v1/devices': { cap: 'camera.manage.global' },
   'POST /api/v1/devices/channels': { cap: 'camera.manage.global' },
+  'POST /api/v1/devices/url-probe': { cap: 'camera.manage.global' },
   'POST /api/v1/devices/:id/sync': { cap: 'camera.manage.global' },
   'PATCH /api/v1/devices/:id': { cap: 'camera.manage.global' },
   'DELETE /api/v1/devices/:id': { cap: 'camera.manage.global' },
