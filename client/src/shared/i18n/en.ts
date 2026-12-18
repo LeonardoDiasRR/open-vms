@@ -144,8 +144,9 @@ export const en = {
 
   // device discovery wizard
   'cameras.discovery.title': 'Add devices',
-  'cameras.discovery.tab_known': 'Known address',
+  'cameras.discovery.tab_known': 'IP address',
   'cameras.discovery.tab_subnet': 'Subnet scan',
+  'cameras.discovery.tab_url': 'URL RTSP',
   'cameras.discovery.address': 'Address',
   'cameras.discovery.examples': 'Address examples',
   'cameras.discovery.examples_title': 'Examples:',
@@ -192,6 +193,17 @@ export const en = {
   'cameras.discovery.no_stream': 'no stream',
   'cameras.discovery.row_error': 'Could not read this device',
   'cameras.discovery.warning_prefix': 'Warning',
+  'cameras.discovery.url_label': 'URL RTSP',
+  'cameras.discovery.url_placeholder': 'rtsp://user:password@host:port/path',
+  'cameras.discovery.brands_title': 'RTSP URLs by manufacturer',
+  'cameras.discovery.url_err_required': 'enter the RTSP URL',
+  'cameras.discovery.url_err_scheme': 'Invalid RTSP URL: use rtsp://',
+  'cameras.discovery.url_err_invalid': 'Invalid RTSP URL',
+  'cameras.discovery.url_err_host': 'Invalid RTSP URL: missing host',
+  'cameras.discovery.url_err_ipv6': 'Invalid RTSP URL: IPv6 not supported',
+  'cameras.discovery.url_err_port': 'Invalid RTSP URL: port out of 1-65535',
+  'cameras.discovery.url_err_credentials_required': 'enter user and password in the URL',
+  'cameras.discovery.url_err_credentials_invalid': 'Invalid RTSP URL: malformed credential',
 
   // manufacturer modal
   'cameras.manufacturer.title': 'Camera manufacturer — {name}',

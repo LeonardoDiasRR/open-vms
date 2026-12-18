@@ -145,8 +145,9 @@ export const ptBR: Record<MessageKey, string> = {
 
   // device discovery wizard
   'cameras.discovery.title': 'Adicionar dispositivos',
-  'cameras.discovery.tab_known': 'Endereço conhecido',
+  'cameras.discovery.tab_known': 'Endereço IP',
   'cameras.discovery.tab_subnet': 'Varredura de sub-rede',
+  'cameras.discovery.tab_url': 'URL RTSP',
   'cameras.discovery.address': 'Endereço',
   'cameras.discovery.examples': 'Exemplos de endereço',
   'cameras.discovery.examples_title': 'Exemplos:',
@@ -193,6 +194,17 @@ export const ptBR: Record<MessageKey, string> = {
   'cameras.discovery.no_stream': 'sem stream',
   'cameras.discovery.row_error': 'Falha ao ler este dispositivo',
   'cameras.discovery.warning_prefix': 'Aviso',
+  'cameras.discovery.url_label': 'URL RTSP',
+  'cameras.discovery.url_placeholder': 'rtsp://usuário:senha@host:porta/caminho',
+  'cameras.discovery.brands_title': 'URLs RTSP por fabricante',
+  'cameras.discovery.url_err_required': 'informe a URL RTSP',
+  'cameras.discovery.url_err_scheme': 'URL RTSP inválida: use rtsp://',
+  'cameras.discovery.url_err_invalid': 'URL RTSP inválida',
+  'cameras.discovery.url_err_host': 'URL RTSP inválida: host ausente',
+  'cameras.discovery.url_err_ipv6': 'URL RTSP inválida: IPv6 fora de escopo',
+  'cameras.discovery.url_err_port': 'URL RTSP inválida: porta fora de 1-65535',
+  'cameras.discovery.url_err_credentials_required': 'informe usuário e senha na URL',
+  'cameras.discovery.url_err_credentials_invalid': 'URL RTSP inválida: credencial codificada',
 
   // manufacturer modal
   'cameras.manufacturer.title': 'Fabricante da câmera — {name}',
