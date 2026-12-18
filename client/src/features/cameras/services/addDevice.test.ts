@@ -1,5 +1,5 @@
-import { test } from 'vitest'; import assert from 'node:assert';
-import { EXAMPLES, defaultPort, parseAddress, expandRange, deviceBody, resultsForScan, subnetEnd, maskIp, invalidOctets, isCameraIneligible, defaultChannels }
+import { describe, expect, it, test } from 'vitest'; import assert from 'node:assert';
+import { EXAMPLES, defaultPort, parseAddress, expandRange, deviceBody, resultsForScan, subnetEnd, maskIp, invalidOctets, isCameraIneligible, defaultChannels, parseRtspUrl }
   from './addDevice';
 
 test('EXAMPLES carries the five NX examples', () => {
@@ -220,4 +220,31 @@ test('deviceBody with channels marks the nvr device and carries the list', () =>
 
 test('defaultChannels: only the channels with a stream are marked by default', () => {
   assert.deepEqual(defaultChannels([{ channel: 7, has_stream: true }, { channel: 13, has_stream: false }]), [7]);
+});
+
+describe('parseRtspUrl', () => {
+  it('aceita a URL completa com porta explicita, senha percent-encoded e caminho', () => {
+    const p = parseRtspUrl('rtsp://rtsp:T3st3%40%232027@hf7093sekm3.sn.mynetname.net:55554/hosts/SRVRONDVMS3/DeviceIpint.11/SourceEndpoint.video:0:0');
+    expect(p).toEqual({
+      host: 'hf7093sekm3.sn.mynetname.net', port: 55554, informada: true,
+      username: 'rtsp', password: 'T3st3@#2027',
+      source: 'rtsp://hf7093sekm3.sn.mynetname.net:55554/hosts/SRVRONDVMS3/DeviceIpint.11/SourceEndpoint.video:0:0',
+    });
+  });
+  it('preserva a query e aplica a porta default 554 na ausencia', () => {
+    expect(parseRtspUrl('rtsp://user:p%3Ass%40x@10.0.0.1/cam/realmonitor?channel=1&subtype=0')).toEqual({
+      host: '10.0.0.1', port: 554, informada: false, username: 'user', password: 'p:ss@x',
+      source: 'rtsp://10.0.0.1:554/cam/realmonitor?channel=1&subtype=0',
+    });
+  });
+  it('exige usuario e senha na URL', () => {
+    expect(parseRtspUrl('rtsp://host/x')).toEqual({ error: 'url_err_credentials_required' });
+    expect(parseRtspUrl('rtsp://user@host/x')).toEqual({ error: 'url_err_credentials_required' });
+  });
+  it('rejeita IPv6, esquema errado, vazio e porta zero', () => {
+    expect(parseRtspUrl('rtsp://u:p@[::1]:8554/path')).toEqual({ error: 'url_err_ipv6' });
+    expect(parseRtspUrl('http://u:p@host/x')).toEqual({ error: 'url_err_scheme' });
+    expect(parseRtspUrl('   ')).toEqual({ error: 'url_err_required' });
+    expect(parseRtspUrl('rtsp://u:p@host:0/x')).toEqual({ error: 'url_err_port' });
+  });
 });

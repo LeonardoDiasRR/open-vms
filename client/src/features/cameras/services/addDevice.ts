@@ -151,3 +151,31 @@ export const isCameraIneligible = (status?: string | null): boolean =>
 // (`has_stream`), never the resolution of the GetProfiles XML (measured fact 5).
 export const defaultChannels = (channels: { channel: number; has_stream: boolean }[]): number[] =>
   (channels || []).filter((c) => c.has_stream).map((c) => c.channel);
+
+// spec 2026-12-18 (aba URL RTSP): parser da URL completa. O `source` sai SEM userinfo (a credencial
+// viaja separada, como o POST /devices manda) e sem fragmento. IPv6 fica fora de escopo.
+export type RtspUrlError = 'url_err_required' | 'url_err_scheme' | 'url_err_invalid' | 'url_err_host'
+  | 'url_err_ipv6' | 'url_err_port' | 'url_err_credentials_required' | 'url_err_credentials_invalid';
+export type ParsedRtspUrl = { host: string; port: number; informada: boolean; username: string; password: string; source: string };
+
+export function parseRtspUrl(value: unknown): ParsedRtspUrl | { error: RtspUrlError } {
+  const v = String(value ?? '').trim();
+  if (!v) return { error: 'url_err_required' };
+  if (!/^rtsp:\/\//i.test(v)) return { error: 'url_err_scheme' };
+  let u: URL;
+  try { u = new URL(v); } catch { return { error: 'url_err_invalid' }; }
+  if (!u.hostname) return { error: 'url_err_host' };
+  if (u.hostname.startsWith('[')) return { error: 'url_err_ipv6' };
+  const informada = u.port !== '';
+  const port = informada ? Number(u.port) : 554;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return { error: 'url_err_port' };
+  if (!u.username || !u.password) return { error: 'url_err_credentials_required' };
+  let username: string;
+  let password: string;
+  try {
+    username = decodeURIComponent(u.username);
+    password = decodeURIComponent(u.password);
+  } catch { return { error: 'url_err_credentials_invalid' }; }
+  const source = `rtsp://${u.hostname}:${port}${u.pathname}${u.search}`;
+  return { host: u.hostname, port, informada, username, password, source };
+}
