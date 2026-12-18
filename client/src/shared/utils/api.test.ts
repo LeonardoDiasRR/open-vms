@@ -591,6 +591,7 @@ test('POST /devices/url-probe: sonda no caminho exato, duplicata, 400 e 403 (spe
     const before = seen.length;
     await assert.rejects(api.probeUrl({ source: src, credential: { username: 'rtsp', password: '' } }), (e: unknown) => statusOf(e) === 400);
     assert.equal(seen.length, before);
+    await assert.rejects(api.probeUrl({ source: 'rtsp://10.0.0.9:0/x', credential: { username: 'rtsp', password: 'p1' } }), (e: unknown) => statusOf(e) === 400);
     await api.probeUrl({ source: 'rtsp://u:senha@10.0.0.9:55554/x', credential: { username: 'rtsp', password: 'p1' } });
     assert.equal(seen[seen.length - 1].url, 'rtsp://10.0.0.9:55554/x');
     // IP 127.0.0.1 on purpose: the addCamera ONVIF ladder against a non-routable IP burns 5x5s and blows

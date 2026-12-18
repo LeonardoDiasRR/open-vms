@@ -375,7 +375,8 @@ function deviceRoutes(store, deps) {
         throw new AppError('field_invalid', { field: 'credential' });
       }
       const clean = withoutUser(source);
-      const port = Number(u.port) || 554;
+      const port = u.port === '' ? 554 : Number(u.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new AppError('field_invalid', { field: 'source' });
       const verdict = await (deps.rtspAuthProbe || probeRtspAuth)(u.hostname, port, user, pass, 5000, clean);
       const status = verdict === 'refused' ? 'invalid_credential' : 'rtsp';
       const existing = (await cat.profiles.listAll()).find((p) => p.source_url === clean);
