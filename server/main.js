@@ -218,6 +218,10 @@ async function startServer(cfg = {}) {
 
   const deps = {
     credentials: { seal: (secret) => seal(secret, masterKey) },
+    // E1 (plano 2026-12-18): seam de sonda das credenciais. O wizard de URL RTSP e o gate do
+    // POST /devices leem deps.rtspAuthProbe; a credencial de teste injeta por conf.credentialProbe
+    // (mesmo seam da rota de credenciais em main.js:720).
+    rtspAuthProbe: conf.credentialProbe,
     expandIps,
     // CFTV preset (TELAS.md T4): the scanner needs ports; inject the default when the client does not ask
     scanRange: (args = {}) => scanRange({ ports: [80, 443, 554, 3702, 8000, 8080], ...args }),
