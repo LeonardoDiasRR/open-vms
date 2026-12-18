@@ -103,7 +103,8 @@ export type Settings = {
   archive_dir_effective: string;
   retention_days: number; disk_max_percent: number; disk: DiskStatus;
 };
-export type Brand = { name: string };
+export type Brand = { name: string; primary?: string | null; secondary?: string | null };
+export type UrlProbeResult = { status: string; camera_id: string | null };
 export type Group = { id: string; name: string; parent_id?: string | null; created_at?: string; server_id?: string };
 export type Cell = { id: string; col: number; row: number; colspan: number; rowspan: number; content?: { kind: string; camera_id: string } | null };
 export type Layout = { id: string; name: string; cells?: Cell[]; created_ts?: number; updated_ts?: number };
@@ -319,6 +320,7 @@ export class ApiClient {
   scanStatus(id: string) { return this.req<Scan>('GET', `/api/v1/discovery/scans/${encodeURIComponent(id)}`); }
   discoveryResults() { return this.req<Discovery[]>('GET', '/api/v1/discovery/results'); }
   addCamera(body: { name: string; addresses?: Address[]; source?: string; credential?: { username: string; password: string }; profiles?: { name: string; source: string; recording_mode?: string }[]; recording_mode?: string; added_via?: string; device?: { kind: string }; channels?: number[] }) { return this.req<Camera>('POST', '/api/v1/devices', body); }
+  probeUrl(body: { source: string; credential: { username: string; password: string } }) { return this.req<UrlProbeResult>('POST', '/api/v1/devices/url-probe', body); }
   // Multi-channel device (spec 2026-10-17): the parent catalog, the on-demand classification and the resync.
   devices() { return this.req<Device[]>('GET', '/api/v1/devices'); }
   deviceChannels(body: { ip: string; port?: number | null; credential: { username: string; password: string } }) {
